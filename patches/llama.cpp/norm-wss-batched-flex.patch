@@ -1,0 +1,620 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index aace505..a77b7a9 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2023,6 +2023,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.sampling.seed = std::stoul(value);
+         }
+     ).set_sampling());
++    add_opt(common_arg(
++        {"--wss-scale"}, "SCALE",
++        string_format("norm-layer weight-space sampling perturbation scale (default: %.1f)", params.sampling.wss_scale),
++        [](common_params & params, const std::string & value) {
++            params.sampling.wss_scale = std::stof(value);
++        }
++    ).set_sampling());
++    add_opt(common_arg(
++        {"--wss-seed"}, "SEED",
++        string_format("norm-layer weight-space sampling RNG seed (default: %u, random: %u)", params.sampling.wss_seed, LLAMA_DEFAULT_SEED),
++        [](common_params & params, const std::string & value) {
++            params.sampling.wss_seed = std::stoul(value);
++        }
++    ).set_sampling());
++    add_opt(common_arg(
++        {"--flex-lambda"}, "LAMBDA",
++        string_format("FLEx failure logit extrapolation weight (default: %.2f, 0.0 = disabled)", params.sampling.flex_lambda),
++        [](common_params & params, const std::string & value) {
++            params.sampling.flex_lambda = std::stof(value);
++        }
++    ).set_sampling());
++    add_opt(common_arg(
++        {"--flex-alpha"}, "ALPHA",
++        string_format("FLEx plausibility threshold alpha (default: %.4f)", params.sampling.flex_alpha),
++        [](common_params & params, const std::string & value) {
++            params.sampling.flex_alpha = std::stof(value);
++        }
++    ).set_sampling());
+     add_opt(common_arg(
+         {"--sampler-seq", "--sampling-seq"}, "SEQUENCE",
+         string_format("simplified sequence for samplers that will be used (default: %s)", sampler_type_chars.c_str()),
+diff --git a/common/common.cpp b/common/common.cpp
+index a218874..ce90456 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2208,7 +2208,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     auto cparams = llama_context_default_params();
+ 
+     cparams.n_ctx             = params.n_ctx;
+-    cparams.n_seq_max         = params.n_parallel;
++    cparams.n_seq_max         = params.n_parallel + std::max<int32_t>(0, params.n_seq_extra);
+     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+diff --git a/common/common.h b/common/common.h
+index 9f20aae..aa9324d 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -235,6 +235,10 @@ inline bool common_grammar_needs_prefill(const common_grammar & g) {
+ // sampling parameters
+ struct common_params_sampling {
+     uint32_t seed = LLAMA_DEFAULT_SEED; // the seed used to initialize llama_sampler
++    float    wss_scale   = 0.0f;               // norm-layer weight-space sampling scale (0.0 = disabled)
++    uint32_t wss_seed    = LLAMA_DEFAULT_SEED; // norm-layer weight-space sampling seed
++    float    flex_lambda = 0.0f;               // FLEx failure logit extrapolation weight (0.0 = disabled)
++    float    flex_alpha  = 0.01f;              // FLEx plausibility threshold alpha
+ 
+     int32_t n_prev             = 64;     // number of previous tokens to remember
+     int32_t n_probs            = 0;      // if greater than 0, output the probabilities of top n_probs tokens.
+@@ -609,6 +613,7 @@ struct common_params {
+     bool ctx_shift         = false; // context shift on infinite text generation
+     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
+     bool kv_unified        = false; // enable unified KV cache
++    int32_t n_seq_extra    = 0;     // extra KV sequences beyond n_parallel (e.g. for FLEx)
+ 
+     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
+     bool verbose_prompt    = false; // print prompt tokens before generation
+diff --git a/include/llama.h b/include/llama.h
+index 2fed582..8f5070f 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -569,6 +569,11 @@ extern "C" {
+ 
+     LLAMA_API void llama_model_free(struct llama_model * model);
+ 
++    // Perturb all F32 normalization layer weights: w_tilde = w + scale * rms(w) * eps, eps ~ N(0, 1).
++    // If scale <= 0.0f, restores original unperturbed norm weights.
++    // Returns the number of norm tensors updated.
++    LLAMA_API int32_t llama_model_perturb_norms(struct llama_model * model, float scale, uint32_t seed);
++
+     LLAMA_API struct llama_context * llama_init_from_model(
+                      struct llama_model * model,
+             struct llama_context_params   params);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4afe7ca..66f9dfb 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -34,6 +34,7 @@
+ #include <cmath>
+ #include <functional>
+ #include <map>
++#include <random>
+ #include <numeric>
+ #include <regex>
+ #include <sstream>
+@@ -3774,6 +3775,70 @@ void llama_model_free(llama_model * model) {
+     delete model;
+ }
+ 
++int32_t llama_model_perturb_norms(struct llama_model * model, float scale, uint32_t seed) {
++    if (!model) {
++        return 0;
++    }
++
++    if (!model->norm_wss_initialized) {
++        for (const auto & item : model->tensors_by_name) {
++            const std::string & name = item.first;
++            struct ggml_tensor * t = item.second;
++            if (t == nullptr || t->type != GGML_TYPE_F32 || t->buffer == nullptr) {
++                continue;
++            }
++            if (name.find("norm") == std::string::npos) {
++                continue;
++            }
++            const size_t n_elem = ggml_nelements(t);
++            if (n_elem == 0) {
++                continue;
++            }
++
++            llama_model::norm_wss_entry entry;
++            entry.tensor = t;
++            entry.orig_data.resize(n_elem);
++            ggml_backend_tensor_get(t, entry.orig_data.data(), 0, ggml_nbytes(t));
++
++            double sum_sq = 0.0;
++            for (float v : entry.orig_data) {
++                sum_sq += (double) v * (double) v;
++            }
++            entry.rms = std::sqrt((float) (sum_sq / (double) n_elem));
++
++            model->norm_wss_entries.push_back(std::move(entry));
++        }
++        model->norm_wss_initialized = true;
++    }
++
++    if (scale <= 0.0f) {
++        if (model->norm_wss_perturbed) {
++            for (const auto & entry : model->norm_wss_entries) {
++                ggml_backend_tensor_set(entry.tensor, entry.orig_data.data(), 0, ggml_nbytes(entry.tensor));
++            }
++            model->norm_wss_perturbed = false;
++        }
++        return (int32_t) model->norm_wss_entries.size();
++    }
++
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> dist(0.0f, 1.0f);
++    std::vector<float> buf;
++
++    for (const auto & entry : model->norm_wss_entries) {
++        const size_t n = entry.orig_data.size();
++        buf.resize(n);
++        const float coeff = scale * entry.rms;
++        for (size_t i = 0; i < n; ++i) {
++            buf[i] = entry.orig_data[i] + coeff * dist(rng);
++        }
++        ggml_backend_tensor_set(entry.tensor, buf.data(), 0, ggml_nbytes(entry.tensor));
++    }
++    model->norm_wss_perturbed = true;
++
++    return (int32_t) model->norm_wss_entries.size();
++}
++
+ int32_t llama_model_n_ctx_train(const llama_model * model) {
+     return model->hparams.n_ctx_train;
+ }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 57ac31f..e0e6729 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1011,6 +1011,15 @@ struct llama_model {
+     // for quantize-stats only
+     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
+ 
++    struct norm_wss_entry {
++        struct ggml_tensor * tensor = nullptr;
++        std::vector<float> orig_data;
++        float rms = 0.0f;
++    };
++    std::vector<norm_wss_entry> norm_wss_entries;
++    bool norm_wss_initialized = false;
++    bool norm_wss_perturbed = false;
++
+     // for keeping track of associated LoRA adapters
+     std::unordered_set<llama_adapter_lora *> loras;
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 224986e..4a59133 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -301,6 +301,13 @@ struct server_slot {
+     };
+     tts_ctx tts;
+ 
++    // FLEx (Failure Logit Extrapolation)
++    bool flex_active = false;
++    llama_seq_id flex_seq_id = -1;
++    int32_t flex_n_past = 0;
++    int32_t flex_i_batch = -1;
++    std::vector<float> flex_last_logits;
++
+     // speculative decoding
+     common_speculative * spec;
+ 
+@@ -479,6 +486,17 @@ struct server_slot {
+ 
+         tts.reset();
+ 
++        if (flex_active) {
++            if (ctx_tgt && flex_seq_id >= 0) {
++                llama_memory_seq_rm(llama_get_memory(ctx_tgt), flex_seq_id, -1, -1);
++            }
++            flex_active = false;
++            flex_seq_id = -1;
++            flex_n_past = 0;
++            flex_i_batch = -1;
++            flex_last_logits.clear();
++        }
++
+         audio_stream.reset();
+         audio_wait = false;
+         audio_commit_rows.clear();
+@@ -589,7 +607,7 @@ struct server_slot {
+     }
+ 
+     bool can_speculate() const {
+-        return !!spec;
++        return !!spec && !flex_active;
+     }
+ 
+     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+@@ -654,6 +672,17 @@ struct server_slot {
+                 }
+             } else {
+                 add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
++                if (flex_active) {
++                    if (flex_n_past >= n_ctx) {
++                        SLT_WRN(*this, "flex: companion context full (flex_n_past=%d, n_ctx=%d), disabling flex\n", flex_n_past, n_ctx);
++                        flex_active = false;
++                        flex_i_batch = -1;
++                        flex_last_logits.clear();
++                    } else {
++                        flex_i_batch = batch.size();
++                        add_ok &= batch.add(flex_seq_id, sampled, flex_n_past++, true, false);
++                    }
++                }
+             }
+ 
+             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
+@@ -1170,6 +1199,9 @@ private:
+ 
+     bool sleeping = false;
+ 
++    float    last_wss_scale = 0.0f;
++    uint32_t last_wss_seed  = LLAMA_DEFAULT_SEED;
++
+     int64_t t_last_load_progress_ms = 0;
+ 
+     // keeps the prompts for the next start, the idle slots included
+@@ -1362,6 +1394,11 @@ private:
+             params_base.load_progress_callback_user_data = &load_progress_text;
+         }
+ 
++        // Reserve companion KV sequences for FLEx (one per parallel slot) and share n_ctx cleanly
++        params_base.kv_unified = true;
++        params_base.n_seq_extra = std::max<int32_t>(params_base.n_seq_extra, params_base.n_parallel);
++        params_base.n_outputs_max = std::max<int32_t>(params_base.n_outputs_max, params_base.n_parallel + params_base.n_seq_extra);
++
+         llama_init = common_init_from_params(params_base);
+ 
+         model_tgt = llama_init->model();
+@@ -1653,7 +1690,7 @@ private:
+         {
+             const int32_t n_batch = llama_n_batch(ctx_tgt);
+             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
+-            batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
++            batch.init(ctx_tgt, std::max(n_batch, 2 * params_base.n_parallel), n_embd);
+         }
+ 
+         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
+@@ -2150,6 +2187,61 @@ private:
+ 
+         slot.task = std::make_unique<const server_task>(std::move(task));
+ 
++        // Initialize FLEx companion stream if requested
++        slot.flex_active = false;
++        slot.flex_seq_id = -1;
++        slot.flex_n_past = 0;
++        slot.flex_i_batch = -1;
++        slot.flex_last_logits.clear();
++        if (slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
++                slot.task->params.sampling.flex_lambda > 0.0f &&
++                !slot.task->flex_neg_tokens.empty()) {
++            slot.flex_active = true;
++            slot.flex_seq_id = params_base.n_parallel + slot.id;
++            llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.flex_seq_id, -1, -1);
++
++            const int32_t n_neg = (int32_t) slot.task->flex_neg_tokens.size();
++            const int32_t n_batch_max = std::max<int32_t>(1, (int32_t) llama_n_batch(ctx_tgt));
++            for (int32_t offset = 0; offset < n_neg; offset += n_batch_max) {
++                const int32_t chunk = std::min(n_batch_max, n_neg - offset);
++                llama_batch fbatch = llama_batch_init(chunk, 0, 1);
++                for (int32_t j = 0; j < chunk; ++j) {
++                    const int32_t pos = offset + j;
++                    fbatch.token[j]     = slot.task->flex_neg_tokens[pos];
++                    fbatch.pos[j]       = pos;
++                    fbatch.n_seq_id[j]  = 1;
++                    fbatch.seq_id[j][0] = slot.flex_seq_id;
++                    fbatch.logits[j]    = (pos == n_neg - 1) ? 1 : 0;
++                }
++                fbatch.n_tokens = chunk;
++                const int rc = llama_decode(ctx_tgt, fbatch);
++                llama_batch_free(fbatch);
++                if (rc != 0) {
++                    SRV_ERR("flex: llama_decode failed during negative prefill (rc=%d)\n", rc);
++                    slot.flex_active = false;
++                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.flex_seq_id, -1, -1);
++                    break;
++                }
++            }
++
++            if (slot.flex_active) {
++                const int n_vocab = llama_vocab_n_tokens(vocab);
++                const float * neg_logits = llama_get_logits_ith(ctx_tgt, -1);
++                if (neg_logits != nullptr && n_vocab > 0) {
++                    slot.flex_last_logits.assign(neg_logits, neg_logits + n_vocab);
++                    slot.flex_n_past = n_neg;
++                    SRV_INF("flex: prefilled %d neg tokens on seq %d (lambda=%.3f, alpha=%.4f)\n",
++                            slot.flex_n_past, slot.flex_seq_id,
++                            slot.task->params.sampling.flex_lambda,
++                            slot.task->params.sampling.flex_alpha);
++                } else {
++                    SRV_ERR("flex: failed to read negative prefill logits\n");
++                    slot.flex_active = false;
++                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.flex_seq_id, -1, -1);
++                }
++            }
++        }
++
+         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
+             slot.state = SLOT_STATE_PROCESSING_PROMPT;
+         } else {
+@@ -3128,6 +3220,27 @@ private:
+                         }
+                     }
+ 
++                    // Apply norm-layer Weight-Space Sampling (WSS) if scale or seed changed
++                    {
++                        const float eff_scale = task.params.sampling.wss_scale;
++                        uint32_t eff_seed = task.params.sampling.wss_seed;
++                        if (eff_scale > 0.0f && eff_seed == LLAMA_DEFAULT_SEED) {
++                            eff_seed = std::random_device{}();
++                        }
++                        if (eff_scale != last_wss_scale || (eff_scale > 0.0f && eff_seed != last_wss_seed)) {
++                            const int32_t n_norms = llama_model_perturb_norms(model_tgt, eff_scale, eff_seed);
++                            SRV_INF("norm-wss: updated %d norm tensors (scale=%.5f, seed=%u)\n", n_norms, eff_scale, eff_seed);
++                            for (auto & s_slot : slots) {
++                                s_slot.prompt_clear();
++                            }
++                            if (prompt_cache) {
++                                prompt_cache->states.clear();
++                            }
++                            last_wss_scale = eff_scale;
++                            last_wss_seed = eff_seed;
++                        }
++                    }
++
+                     // the task is not deferred past this point
+                     if (plan.update_cache && prompt_cache) {
+                         update_prompt_cache(*slot, task);
+@@ -3901,6 +4014,9 @@ private:
+ 
+         // start populating the batch for this iteration
+         batch.clear();
++        iterate(slots, [&](server_slot & slot) {
++            slot.flex_i_batch = -1;
++        });
+ 
+         // track if given slot can be batched with slots already in the batch
+         auto & slot_batched = batch.slot_batched;
+@@ -4874,6 +4990,8 @@ private:
+                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+         };
+ 
++
++
+         iterate(slots, [&](server_slot & slot) {
+             // optionally send prompt processing progress
+             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
+@@ -4929,6 +5047,37 @@ private:
+             // shifted according to the current sub-batch
+             const int tok_idx = slot.i_batch - off;
+ 
++            if (slot.flex_active) {
++                const float * logits_f = nullptr;
++                if (slot.flex_i_batch >= 0) {
++                    if (is_inside_view(slot.flex_i_batch)) {
++                        logits_f = llama_get_logits_ith(slot.ctx_tgt, slot.flex_i_batch - off);
++                    }
++                } else if (!slot.flex_last_logits.empty()) {
++                    logits_f = slot.flex_last_logits.data();
++                }
++                if (logits_f != nullptr) {
++                    float * logits_c = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
++                    const int n_vocab = llama_vocab_n_tokens(vocab);
++                    const float lambda = slot.task->params.sampling.flex_lambda;
++                    const float alpha  = slot.task->params.sampling.flex_alpha;
++                    float max_c = -INFINITY;
++                    for (int v = 0; v < n_vocab; ++v) {
++                        if (logits_c[v] > max_c) {
++                            max_c = logits_c[v];
++                        }
++                    }
++                    const float thresh = (alpha > 0.0f) ? (max_c + std::log(alpha)) : -INFINITY;
++                    for (int v = 0; v < n_vocab; ++v) {
++                        if (logits_c[v] < thresh) {
++                            logits_c[v] = -INFINITY;
++                        } else {
++                            logits_c[v] = (1.0f + lambda) * logits_c[v] - lambda * logits_f[v];
++                        }
++                    }
++                }
++            }
++
+             llama_token id;
+             {
+                 scoped_timer timer(t_sampl, n_sampl);
+@@ -4936,6 +5085,7 @@ private:
+             }
+ 
+             slot.i_batch = -1;
++            slot.flex_i_batch = -1;
+ 
+             common_sampler_accept(slot.smpl.get(), id, true);
+ 
+@@ -4970,6 +5120,8 @@ private:
+                 return;
+             }
+ 
++
++
+             slot.print_timings_tg();
+         });
+ 
+@@ -5119,6 +5271,8 @@ private:
+ 
+             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+         });
++
++
+     }
+ 
+     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
+@@ -5383,7 +5537,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             const json & data,
+             const std::vector<raw_buffer> & files,
+             task_response_type res_type,
+-            const common_chat_session & chat_session) {
++            const common_chat_session & chat_session,
++            const std::vector<llama_token> & flex_neg_tokens) {
+     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
+ 
+     auto res = create_response();
+@@ -5431,6 +5586,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+         }
+ 
++        std::vector<llama_token> resolved_flex_neg_tokens = flex_neg_tokens;
++        const float flex_lambda = json_value(data, "flex_lambda", params.sampling.flex_lambda);
++        if (flex_lambda > 0.0f && resolved_flex_neg_tokens.empty() && data.contains("flex_neg_prompt")) {
++            auto neg_inputs = tokenize_input_prompts(
++                ctx_server.vocab, ctx_server.mctx, data.at("flex_neg_prompt"), true, true, ctx_server.init_opt);
++            if (!neg_inputs.empty()) {
++                resolved_flex_neg_tokens = neg_inputs[0].get_tokens();
++            }
++        }
++
+         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
+ 
+         for (size_t i = 0; i < inputs.size(); i++) {
+@@ -5461,6 +5626,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             task.params.oaicompat_cmpl_id = completion_id;
+             task.params.oaicompat_model   = meta->model_name;
+ 
++            if (task.params.sampling.flex_lambda > 0.0f && !resolved_flex_neg_tokens.empty()) {
++                task.flex_neg_tokens = resolved_flex_neg_tokens;
++            }
++
+             // prepare child tasks
+             if (task.params.n_cmpl > 1) {
+                 int n_children = task.params.n_cmpl - 1;
+@@ -6112,13 +6281,33 @@ void server_routes::init_routes() {
+             meta->chat_params,
+             files,
+             session);
++        std::vector<llama_token> flex_neg_tokens;
++        const float flex_lambda = json_value(body, "flex_lambda", params.sampling.flex_lambda);
++        if (flex_lambda > 0.0f && body.contains("flex_neg_messages") && body.at("flex_neg_messages").is_array()) {
++            json neg_body = body;
++            neg_body["messages"] = body.at("flex_neg_messages");
++            neg_body.erase("flex_neg_messages");
++            std::vector<raw_buffer> neg_files;
++            common_chat_session neg_session;
++            oaicompat_chat_params_parse(
++                ctx_server.vocab,
++                neg_body,
++                meta->chat_params,
++                neg_files,
++                neg_session);
++            server_tokens neg_toks = tokenize_chat_prompt(
++                ctx_server.vocab, ctx_server.mctx, neg_session, neg_files, params.chat_input_special, ctx_server.init_opt);
++            flex_neg_tokens = neg_toks.get_tokens();
++        }
++
+         return handle_completions_impl(
+             req,
+             SERVER_TASK_TYPE_COMPLETION,
+             body_parsed,
+             files,
+             TASK_RESPONSE_TYPE_OAI_CHAT,
+-            session);
++            session,
++            flex_neg_tokens);
+     };
+ 
+     this->post_chat_completions_tok = [this](const server_http_req & req) {
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 4bd8cf3..c8db909 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -155,7 +155,8 @@ private:
+             const json & data,
+             const std::vector<raw_buffer> & files,
+             task_response_type res_type,
+-            const common_chat_session & chat_session = {});
++            const common_chat_session & chat_session = {},
++            const std::vector<llama_token> & flex_neg_tokens = {});
+     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
+     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
+     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e98..5f2b0fe 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -179,6 +179,21 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+     add((new field_num("seed", params.sampling.seed))
+         ->set_desc("Set the random number generator (RNG) seed (-1 = random)"));
+ 
++    add((new field_num("wss_scale", params.sampling.wss_scale))
++        ->set_limits(0.0f, std::numeric_limits<float>::infinity())
++        ->set_desc("Norm-layer weight-space sampling perturbation scale (0.0 = disabled)"));
++
++    add((new field_num("wss_seed", params.sampling.wss_seed))
++        ->set_desc("Norm-layer weight-space sampling RNG seed (-1 = random)"));
++
++    add((new field_num("flex_lambda", params.sampling.flex_lambda))
++        ->set_limits(0.0f, std::numeric_limits<float>::infinity())
++        ->set_desc("FLEx failure logit extrapolation weight (0.0 = disabled)"));
++
++    add((new field_num("flex_alpha", params.sampling.flex_alpha))
++        ->set_limits(0.0f, 1.0f)
++        ->set_desc("FLEx plausibility threshold alpha"));
++
+     add((new field_num("n_probs", params.sampling.n_probs))
+         ->add_alias("logprobs") // use "logprobs" if "n_probs" wasn't provided
+         ->set_desc("If greater than 0, output the probabilities of top N tokens for each generated token"));
+diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
+index e72d406..d2f7dc8 100644
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -43,6 +43,10 @@ json task_params::to_json(bool only_metrics) const {
+     if (only_metrics) {
+         return json {
+             {"seed",                      sampling.seed},
++            {"wss_scale",                 sampling.wss_scale},
++            {"wss_seed",                  sampling.wss_seed},
++            {"flex_lambda",               sampling.flex_lambda},
++            {"flex_alpha",                sampling.flex_alpha},
+             {"temperature",               sampling.temp},
+             {"dynatemp_range",            sampling.dynatemp_range},
+             {"dynatemp_exponent",         sampling.dynatemp_exponent},
+@@ -95,6 +99,10 @@ json task_params::to_json(bool only_metrics) const {
+ 
+     return json {
+         {"seed",                      sampling.seed},
++        {"wss_scale",                 sampling.wss_scale},
++        {"wss_seed",                  sampling.wss_seed},
++        {"flex_lambda",               sampling.flex_lambda},
++        {"flex_alpha",                sampling.flex_alpha},
+         {"temperature",               sampling.temp},
+         {"dynatemp_range",            sampling.dynatemp_range},
+         {"dynatemp_exponent",         sampling.dynatemp_exponent},
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 76ef70b..3beb30c 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -190,6 +190,7 @@ struct server_task {
+     // used by SERVER_TASK_TYPE_INFERENCE
+     task_params   params;
+     server_tokens tokens;
++    std::vector<llama_token> flex_neg_tokens;
+ 
+     // only used by CLI, this allow tokenizing CLI inputs on server side
+     // we need this because mtmd_context and vocab are not accessible outside of server_context
+@@ -332,6 +333,7 @@ struct server_task {
+         copy.params    = params;
+         copy.type      = type;
+         copy.tokens    = tokens.clone();
++        copy.flex_neg_tokens = flex_neg_tokens;
+         copy.id_slot   = -1; // child tasks cannot specify slot
+ 
+         // use different sampling seed for each child

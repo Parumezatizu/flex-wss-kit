@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""DSH + Strata WSS/FLEx transparent OpenAI-compatible proxy.
+
+Listens on 127.0.0.1:<port> (default 18197) and proxies /v1/* and /health to
+an upstream OpenAI-compatible server (default http://127.0.0.1:18196).
+Supports both streaming SSE and non-streaming /v1/chat/completions.
+"""
+
+from __future__ import annotations
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+
+DEFAULT_CONTROL = {
+    "temperature": None,
+    "wss_scale": 0.0,
+    "wss_seed": 0,
+    "flex_lambda": 0.0,
+    "flex_alpha": 0.01,
+    "flex_neg_prefix_messages": [],
+    "flex_only_first_turn": True,
+    "flex_max_tokens": 0,
+}
+
+
+class ProxyState:
+    def __init__(self, upstream: str) -> None:
+        self.upstream = upstream.rstrip("/")
+        self.lock = threading.Lock()
+        self.control = dict(DEFAULT_CONTROL)
+        self.stats = {
+            "requests_total": 0,
+            "chat_completions_total": 0,
+            "streaming_requests": 0,
+            "non_streaming_requests": 0,
+            "flex_injected_turns": 0,
+            "flex_skipped_turns": 0,
+            "errors": 0,
+            "last_injected_params": {},
+            "streaming_latencies_ms": [],
+            "non_streaming_latencies_ms": [],
+        }
+
+    def update_control(self, payload: dict) -> dict:
+        with self.lock:
+            for key in DEFAULT_CONTROL:
+                if key in payload:
+                    self.control[key] = payload[key]
+            return dict(self.control)
+
+    def get_control(self) -> dict:
+        with self.lock:
+            return dict(self.control)
+
+    def record_request(self, *, is_chat: bool = False, is_stream: bool = False,
+                       latency_ms: float | None = None, injected: dict | None = None,
+                       flex_injected: bool | None = None, error: bool = False) -> None:
+        with self.lock:
+            self.stats["requests_total"] += 1
+            if error:
+                self.stats["errors"] += 1
+            if is_chat:
+                self.stats["chat_completions_total"] += 1
+                if is_stream:
+                    self.stats["streaming_requests"] += 1
+                    if latency_ms is not None:
+                        self.stats["streaming_latencies_ms"].append(round(latency_ms, 2))
+                else:
+                    self.stats["non_streaming_requests"] += 1
+                    if latency_ms is not None:
+                        self.stats["non_streaming_latencies_ms"].append(round(latency_ms, 2))
+                if injected is not None:
+                    self.stats["last_injected_params"] = injected
+                if flex_injected is True:
+                    self.stats["flex_injected_turns"] += 1
+                elif flex_injected is False:
+                    self.stats["flex_skipped_turns"] += 1
+
+    def get_stats(self) -> dict:
+        with self.lock:
+            return {
+                **self.stats,
+                "control": dict(self.control),
+            }
+
+
+def inject_chat_params(body: dict, control: dict) -> tuple[dict, dict, bool]:
+    """Inject WSS/FLEx/temperature parameters into a /v1/chat/completions payload."""
+    out = dict(body)
+    injected = {}
+
+    if control.get("temperature") is not None:
+        out["temperature"] = control["temperature"]
+        injected["temperature"] = control["temperature"]
+
+    wss_scale = float(control.get("wss_scale") or 0.0)
+    wss_seed = int(control.get("wss_seed") or 0)
+    out["wss_scale"] = wss_scale
+    out["wss_seed"] = wss_seed
+    injected["wss_scale"] = wss_scale
+    injected["wss_seed"] = wss_seed
+
+    flex_lambda = float(control.get("flex_lambda") or 0.0)
+    flex_alpha = float(control.get("flex_alpha") or 0.01)
+    flex_max_tokens = int(control.get("flex_max_tokens") or 0)
+    neg_prefix = control.get("flex_neg_prefix_messages") or []
+    only_first = bool(control.get("flex_only_first_turn", True))
+
+    messages = out.get("messages") or []
+    has_assistant = any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
+
+    flex_injected = False
+    if flex_lambda > 0.0 and neg_prefix:
+        if (not only_first) or (not has_assistant):
+            out["flex_lambda"] = flex_lambda
+            out["flex_alpha"] = flex_alpha
+            out["flex_neg_messages"] = list(neg_prefix)
+            if flex_max_tokens > 0:
+                out["flex_max_tokens"] = flex_max_tokens
+                injected["flex_max_tokens"] = flex_max_tokens
+            injected["flex_lambda"] = flex_lambda
+            injected["flex_alpha"] = flex_alpha
+            injected["flex_neg_messages_len"] = len(neg_prefix)
+            flex_injected = True
+        else:
+            out["flex_lambda"] = 0.0
+            injected["flex_lambda"] = 0.0
+            flex_injected = False
+    else:
+        out["flex_lambda"] = 0.0
+        injected["flex_lambda"] = 0.0
+
+    return out, injected, flex_injected
+
+
+def make_handler(state: ProxyState):
+    class ProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            # Keep stdout/stderr clean unless debugging
+            pass
+
+        def _send_json(self, status: int, data: dict) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self) -> bytes:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            return self.rfile.read(length) if length > 0 else b""
+
+        def do_GET(self) -> None:
+            if self.path == "/_stats":
+                self._send_json(200, state.get_stats())
+                return
+            if self.path == "/health" or self.path.startswith("/v1/"):
+                self._proxy_request("GET")
+                return
+            self._send_json(404, {"error": f"Unknown path: {self.path}"})
+
+        def do_POST(self) -> None:
+            if self.path == "/_control":
+                try:
+                    payload = json.loads(self._read_body().decode("utf-8") or "{}")
+                    updated = state.update_control(payload)
+                    self._send_json(200, {"ok": True, "control": updated})
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            if self.path.startswith("/v1/"):
+                self._proxy_request("POST")
+                return
+            self._send_json(404, {"error": f"Unknown path: {self.path}"})
+
+        def _proxy_request(self, method: str) -> None:
+            t0 = time.monotonic()
+            raw_body = self._read_body() if method == "POST" else None
+            is_chat = method == "POST" and self.path.split("?")[0] == "/v1/chat/completions"
+            is_stream = False
+            injected = None
+            flex_injected = None
+
+            if is_chat and raw_body:
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                    is_stream = bool(parsed.get("stream", False))
+                    modified, injected, flex_injected = inject_chat_params(parsed, state.get_control())
+                    raw_body = json.dumps(modified, ensure_ascii=False).encode("utf-8")
+                except Exception as exc:
+                    state.record_request(error=True)
+                    self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
+                    return
+
+            headers = {}
+            for k, v in self.headers.items():
+                kl = k.lower()
+                if kl in {"host", "content-length", "connection", "accept-encoding"}:
+                    continue
+                headers[k] = v
+            if raw_body is not None:
+                headers["Content-Length"] = str(len(raw_body))
+                headers.setdefault("Content-Type", "application/json")
+
+            req = urllib.request.Request(
+                f"{state.upstream}{self.path}",
+                data=raw_body,
+                headers=headers,
+                method=method,
+            )
+
+            try:
+                with urllib.request.urlopen(req, timeout=600) as resp:
+                    status = resp.status
+                    resp_ct = resp.headers.get("Content-Type", "")
+                    streaming_resp = is_stream or ("text/event-stream" in resp_ct.lower())
+
+                    self.send_response(status)
+                    for k, v in resp.headers.items():
+                        kl = k.lower()
+                        if kl in {"transfer-encoding", "connection", "content-length"}:
+                            continue
+                        self.send_header(k, v)
+
+                    if streaming_resp:
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        while True:
+                            chunk = resp.read(4096)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        self.close_connection = True
+                    else:
+                        data = resp.read()
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+
+                latency_ms = (time.monotonic() - t0) * 1000.0
+                state.record_request(
+                    is_chat=is_chat,
+                    is_stream=streaming_resp if is_chat else False,
+                    latency_ms=latency_ms,
+                    injected=injected,
+                    flex_injected=flex_injected,
+                )
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read()
+                self.send_response(exc.code)
+                self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(err_body)))
+                self.end_headers()
+                self.wfile.write(err_body)
+                state.record_request(is_chat=is_chat, error=True)
+            except Exception as exc:
+                state.record_request(is_chat=is_chat, error=True)
+                self._send_json(502, {"error": f"Upstream error: {exc}"})
+
+    return ProxyHandler
+
+
+def run_self_test() -> int:
+    """Spin up a dummy upstream server + proxy and verify JSON, SSE, /_control, and /_stats."""
+    received_payloads: list[dict] = []
+
+    class DummyUpstreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                body = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            received_payloads.append(payload)
+
+            if payload.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                events = [
+                    {"id": "1", "choices": [{"delta": {"content": "hello "}}]},
+                    {"id": "2", "choices": [{"delta": {"content": "world"}}]},
+                ]
+                for ev in events:
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            else:
+                body = json.dumps({
+                    "id": "chatcmpl-test",
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "echo_injected": {
+                        "wss_scale": payload.get("wss_scale"),
+                        "wss_seed": payload.get("wss_seed"),
+                        "flex_lambda": payload.get("flex_lambda"),
+                        "flex_max_tokens": payload.get("flex_max_tokens"),
+                        "flex_neg_messages": payload.get("flex_neg_messages"),
+                        "temperature": payload.get("temperature"),
+                    },
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    upstream_srv = ThreadingHTTPServer(("127.0.0.1", 0), DummyUpstreamHandler)
+    upstream_port = upstream_srv.server_address[1]
+    threading.Thread(target=upstream_srv.serve_forever, daemon=True).start()
+
+    state = ProxyState(f"http://127.0.0.1:{upstream_port}")
+    proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+    proxy_port = proxy_srv.server_address[1]
+    threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+    base = f"http://127.0.0.1:{proxy_port}"
+    try:
+        # 1. Health check
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+            assert json.loads(r.read().decode())["status"] == "ok"
+
+        # 2. Set /_control
+        ctrl_req = urllib.request.Request(
+            f"{base}/_control",
+            data=json.dumps({
+                "temperature": 0.0,
+                "wss_scale": 0.08,
+                "wss_seed": 4001,
+                "flex_lambda": 0.4,
+                "flex_alpha": 0.01,
+                "flex_neg_prefix_messages": [{"role": "user", "content": "bad attempt"}],
+                "flex_only_first_turn": True,
+                "flex_max_tokens": 256,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(ctrl_req, timeout=5) as r:
+            assert json.loads(r.read().decode())["ok"] is True
+
+        # 3. Turn 1 non-streaming (no assistant message -> FLEx injected)
+        req1 = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({"model": "test", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=5) as r:
+            res1 = json.loads(r.read().decode())
+        inj1 = res1["echo_injected"]
+        assert inj1["wss_scale"] == 0.08
+        assert inj1["wss_seed"] == 4001
+        assert inj1["temperature"] == 0.0
+        assert inj1["flex_lambda"] == 0.4
+        assert inj1["flex_max_tokens"] == 256
+        assert len(inj1["flex_neg_messages"]) == 1
+
+        # 4. Turn 2 streaming (assistant message present -> flex_lambda == 0.0)
+        req2 = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({
+                "model": "test",
+                "stream": True,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "calling tool"},
+                    {"role": "user", "content": "tool result"},
+                ],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=5) as r:
+            sse_text = r.read().decode("utf-8")
+        assert "hello " in sse_text and "[DONE]" in sse_text
+        assert received_payloads[-1]["flex_lambda"] == 0.0
+
+        # 5. Check /_stats
+        with urllib.request.urlopen(f"{base}/_stats", timeout=5) as r:
+            stats = json.loads(r.read().decode())
+        assert stats["chat_completions_total"] == 2
+        assert stats["streaming_requests"] == 1
+        assert stats["non_streaming_requests"] == 1
+        assert stats["flex_injected_turns"] == 1
+        assert stats["flex_skipped_turns"] == 1
+
+        print("flex_wss_proxy.py --self-test: PASS")
+        return 0
+    finally:
+        proxy_srv.shutdown()
+        upstream_srv.shutdown()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="DSH + Strata WSS/FLEx Proxy")
+    parser.add_argument("--port", type=int, default=18197, help="Port to listen on (default: 18197)")
+    parser.add_argument("--upstream", default="http://127.0.0.1:18196", help="Upstream base URL")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in mock self-test")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    state = ProxyState(args.upstream)
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state))
+    print(f"flex_wss_proxy listening on http://127.0.0.1:{args.port} -> {state.upstream}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

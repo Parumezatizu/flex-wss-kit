@@ -1,0 +1,676 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 8d4682a..cd67bf2 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -215,6 +215,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
+ #include <array>
+ #include <chrono>
+ #include <algorithm>
++#include <random>
+ #include <memory>
+ #include <iostream>
+ #include <functional>
+@@ -2606,6 +2607,162 @@ bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss,
+     return false;
+ }
+ 
++struct NormWssManager {
++    struct NormTensor {
++        std::string name;
++        void* dev_ptr = nullptr;
++        size_t count = 0;
++        std::vector<float> orig;
++        float rms = 0.0f;
++    };
++    std::vector<NormTensor> tensors;
++    bool scanned = false;
++    bool perturbed = false;
++    std::vector<float> scratch;
++
++    void init_if_needed(const strata::core::WeightTable& wt) {
++        if (scanned) return;
++        scanned = true;
++        for (const auto& [name, w] : wt.all()) {
++            if (!w.resident || w.data == nullptr || w.kind != strata::core::WeightKind::F32 || w.elements <= 0) continue;
++            if (name.find("norm") == std::string::npos) continue;
++            if (name.size() < 7 || name.compare(name.size() - 7, 7, ".weight") != 0) continue;
++            NormTensor nt;
++            nt.name = name;
++            nt.dev_ptr = const_cast<void*>(w.data);
++            nt.count = (size_t) w.elements;
++            nt.orig.resize(nt.count);
++            if (cudaMemcpy(nt.orig.data(), w.data, nt.count * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
++                std::fprintf(stderr, "[norm-wss] warning: failed to snapshot %s\n", name.c_str());
++                continue;
++            }
++            double sum_sq = 0.0;
++            for (float v : nt.orig) sum_sq += (double) v * (double) v;
++            nt.rms = (float) std::sqrt(sum_sq / (double) nt.count);
++            tensors.push_back(std::move(nt));
++        }
++    }
++
++    bool apply(const strata::core::WeightTable& wt, float scale, uint64_t seed) {
++        init_if_needed(wt);
++        if (scale <= 0.0f) {
++            if (!perturbed) return true;
++            for (const NormTensor& nt : tensors) {
++                if (cudaMemcpy(nt.dev_ptr, nt.orig.data(), nt.count * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
++                    return false;
++            }
++            cudaDeviceSynchronize();
++            perturbed = false;
++            std::fprintf(stderr, "[norm-wss] restored %zu norm tensors\n", tensors.size());
++            return true;
++        }
++        std::mt19937 rng(static_cast<unsigned int>(seed));
++        std::normal_distribution<float> dist(0.0f, 1.0f);
++        for (const NormTensor& nt : tensors) {
++            scratch.resize(nt.count);
++            const float sigma = scale * nt.rms;
++            for (size_t i = 0; i < nt.count; ++i) {
++                scratch[i] = nt.orig[i] + sigma * dist(rng);
++            }
++            if (cudaMemcpy(nt.dev_ptr, scratch.data(), nt.count * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
++                return false;
++        }
++        cudaDeviceSynchronize();
++        perturbed = true;
++        std::fprintf(stderr, "[norm-wss] updated %zu norm tensors (scale=%g, seed=%llu)\n",
++                     tensors.size(), (double) scale, (unsigned long long) seed);
++        return true;
++    }
++};
++
++static int32_t flex_combine_greedy(const float* clean_logits, const float* neg_logits, int n_vocab,
++                                   float lambda, float alpha) {
++    if (n_vocab <= 0) return 0;
++    float max_c = -std::numeric_limits<float>::infinity();
++    for (int v = 0; v < n_vocab; ++v) {
++        if (clean_logits[v] > max_c) max_c = clean_logits[v];
++    }
++    const float thresh = (alpha > 0.0f) ? (max_c + std::log(alpha)) : -std::numeric_limits<float>::infinity();
++    int32_t best_id = 0;
++    float best_val = -std::numeric_limits<float>::infinity();
++    const float w_c = 1.0f + lambda;
++    for (int v = 0; v < n_vocab; ++v) {
++        const float c = clean_logits[v];
++        if (c >= thresh) {
++            const float val = w_c * c - lambda * neg_logits[v];
++            if (val > best_val) { best_val = val; best_id = v; }
++        }
++    }
++    return best_id;
++}
++
++static int32_t flex_sample_logits(const std::vector<float>& logits, int n_vocab,
++                                  float temperature, int top_k, float top_p, float min_p,
++                                  std::mt19937_64& rng) {
++    if (n_vocab <= 0) return 0;
++    if (temperature <= 0.0f) {
++        int32_t best = 0;
++        float best_v = logits[0];
++        for (int i = 1; i < n_vocab; ++i) {
++            if (logits[(size_t) i] > best_v) { best_v = logits[(size_t) i]; best = i; }
++        }
++        return best;
++    }
++    struct Cand { float val; int32_t id; };
++    std::vector<Cand> cands;
++    cands.reserve((size_t) std::min(n_vocab, 4096));
++    for (int i = 0; i < n_vocab; ++i) {
++        const float v = logits[(size_t) i];
++        if (std::isfinite(v)) cands.push_back({v, i});
++    }
++    if (cands.empty()) return 0;
++    const size_t k = (top_k > 0 && (size_t) top_k < cands.size()) ? (size_t) top_k : cands.size();
++    if (k < cands.size()) {
++        std::nth_element(cands.begin(), cands.begin() + (std::ptrdiff_t) (k - 1), cands.end(),
++                         [](const Cand& a, const Cand& b) { return a.val > b.val; });
++        cands.resize(k);
++    }
++    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.val > b.val; });
++    double sum = 0.0;
++    std::vector<double> probs(cands.size());
++    for (size_t i = 0; i < cands.size(); ++i) {
++        const double p = std::exp(((double) cands[i].val - (double) cands[0].val) / (double) temperature);
++        probs[i] = p;
++        sum += p;
++    }
++    if (sum <= 0.0) return cands[0].id;
++    for (double& p : probs) p /= sum;
++    if (min_p > 0.0f && min_p < 1.0f) {
++        const double p_cut = (double) min_p * probs[0];
++        size_t keep = 1;
++        while (keep < probs.size() && probs[keep] >= p_cut) ++keep;
++        probs.resize(keep);
++        cands.resize(keep);
++    }
++    if (top_p > 0.0f && top_p < 1.0f) {
++        double cum = 0.0;
++        size_t keep = 0;
++        for (size_t i = 0; i < probs.size(); ++i) {
++            cum += probs[i];
++            ++keep;
++            if (cum >= (double) top_p) break;
++        }
++        if (keep < 1) keep = 1;
++        probs.resize(keep);
++        cands.resize(keep);
++    }
++    double rsum = 0.0;
++    for (double p : probs) rsum += p;
++    std::uniform_real_distribution<double> u(0.0, rsum);
++    const double r = u(rng);
++    double acc = 0.0;
++    for (size_t i = 0; i < probs.size(); ++i) {
++        acc += probs[i];
++        if (r <= acc) return cands[i].id;
++    }
++    return cands.back().id;
++}
++
+ /// STRATA_CKPT_POOL: the storage of dropped checkpoints, for the next save or slot copy to reuse.  `give` keeps a
+ /// checkpoint's vectors (its tokens, pictures and marks cleared), `take` hands one back (an empty checkpoint when none
+ /// is kept).  At most `cap` are kept (a batch admission drops and takes about two; STRATA_CKPT_POOL=N), the rest are
+@@ -14016,6 +14173,13 @@ int main(int argc, char** argv) {
+         // checkpoints taken inside it
+         ConvCheckpoint::PromptPlan seg_plan;
+         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
++        NormWssManager norm_wss;
++        float last_wss_scale = 0.0f;
++        long long last_wss_seed = -1;
++        strata::core::SessionState flex_neg_ss;
++        void* flex_neg_sbuf = nullptr;
++        bool flex_neg_ready = false;
++        bool flex_slots_ready = false;
+         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
+         // (the snapshots accept a null draft)
+         // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
+@@ -19005,6 +19169,12 @@ int main(int argc, char** argv) {
+             std::string req_bias_text;
+             bool req_bias_present = false;
+             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
++            float req_wss_scale = 0.0f;
++            long long req_wss_seed = -1;
++            float req_flex_lambda = 0.0f;
++            float req_flex_alpha = 0.01f;
++            std::vector<int64_t> req_flex_neg_ids;
++            int64_t req_flex_max_tokens = 0;
+             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
+             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
+             int req_logprobs = -1;
+@@ -19114,6 +19284,22 @@ int main(int argc, char** argv) {
+                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
+                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
+                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
++                    else if (key == "wss_scale") req_wss_scale = std::max(0.0f, fv);
++                    else if (key == "wss_seed") req_wss_seed = std::strtoll(tok.c_str() + eq + 1, nullptr, 10);
++                    else if (key == "flex_lambda") req_flex_lambda = std::max(0.0f, fv);
++                    else if (key == "flex_alpha") req_flex_alpha = std::max(0.0f, fv);
++                    else if (key == "flex_max_tokens") req_flex_max_tokens = std::max<int64_t>(0, std::strtoll(tok.c_str() + eq + 1, nullptr, 10));
++                    else if (key == "flex_neg_ids") {
++                        req_flex_neg_ids.clear();
++                        const std::string csv = tok.substr(eq + 1);
++                        for (size_t p = 0; p < csv.size();) {
++                            const size_t c = csv.find(",", p);
++                            const std::string one = csv.substr(p, c == std::string::npos ? std::string::npos : c - p);
++                            if (!one.empty()) req_flex_neg_ids.push_back(std::strtoll(one.c_str(), nullptr, 10));
++                            if (c == std::string::npos) break;
++                            p = c + 1;
++                        }
++                    }
+                     else if (key == "img_keys") {
+                         req_img_keys.clear();
+                         const char* q = tok.c_str() + eq + 1;
+@@ -19467,9 +19653,132 @@ int main(int argc, char** argv) {
+                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
+                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
+             }
++            const bool flex_on = (req_flex_lambda > 0.0f && !req_flex_neg_ids.empty());
++            {
++                const float eff_wss_scale = (req_wss_scale > 0.0f) ? req_wss_scale : 0.0f;
++                long long eff_wss_seed = -1;
++                if (eff_wss_scale > 0.0f) {
++                    if (req_wss_seed <= 0) {
++                        static std::random_device rd;
++                        eff_wss_seed = (long long) ((((uint64_t) rd() << 32) ^ (uint64_t) rd()) & 0x7fffffffULL);
++                        if (eff_wss_seed <= 0) eff_wss_seed = 1;
++                    } else {
++                        eff_wss_seed = req_wss_seed;
++                    }
++                }
++                const bool wss_changed = (eff_wss_scale != last_wss_scale) ||
++                                         (eff_wss_scale > 0.0f && eff_wss_seed != last_wss_seed);
++                if (wss_changed) {
++                    if (!norm_wss.apply(wt, eff_wss_scale, (uint64_t) std::max(0LL, eff_wss_seed))) {
++                        std::printf("ERR norm-wss apply failed\n");
++                        std::fflush(stdout);
++                        return 1;
++                    }
++                    last_wss_scale = eff_wss_scale;
++                    last_wss_seed = eff_wss_seed;
++                    live_ok = false;
++                    checks.clear();
++                    tail_ckpt_len = -1;
++                    conversations.clear();
++                    spill_clear();
++                    for (BSlot& sl : bs) {
++                        if (sl.active) sl.tainted = true;
++                        else { sl.cached = false; sl.partial = false; sl.checks.clear(); }
++                    }
++                }
++            }
++            std::vector<float> flex_last_logits;
++            std::vector<float> flex_clean_logits;
++            int64_t flex_neg_pos = 0;
++            if (flex_on) {
++                if (o.batch > 0 || n_stages > 1) {
++                    std::printf("ERR flex not supported with --batch or multi-stage\n");
++                    std::fflush(stdout);
++                    return 1;
++                }
++                if (!flex_neg_ready) {
++                    size_t fb0 = 0, tb0 = 0;
++                    cudaMemGetInfo(&fb0, &tb0);
++                    const uint64_t fbytes = strata::core::session_bytes(g, o.max_context, K, ss.layer_lo, ss.layer_hi);
++                    if (cudaMalloc(&flex_neg_sbuf, fbytes) != cudaSuccess ||
++                        strata::core::session_init(g, o.max_context, K, flex_neg_sbuf, flex_neg_ss, ss.layer_lo, ss.layer_hi) == 0) {
++                        cudaGetLastError();
++                        if (flex_neg_sbuf != nullptr) { cudaFree(flex_neg_sbuf); flex_neg_sbuf = nullptr; }
++                        std::printf("ERR flex neg session allocation failed (need %.1f MiB, free %.1f MiB)\n",
++                                    (double) fbytes / 1048576.0, (double) fb0 / 1048576.0);
++                        std::fflush(stdout);
++                        return 1;
++                    }
++                    flex_neg_ss.ple = ss.ple;
++                    flex_neg_ss.ple.hist = flex_neg_ss.ple_hist;
++                    flex_neg_ready = true;
++                    size_t fb1 = 0, tb1 = 0;
++                    cudaMemGetInfo(&fb1, &tb1);
++                    std::fprintf(stderr, "[flex] allocated GPU neg session: %.1f MiB (free %.1f -> %.1f MiB)\n",
++                                 (double) fbytes / 1048576.0, (double) fb0 / 1048576.0, (double) fb1 / 1048576.0);
++                }
++                if (!flex_slots_ready) {
++                    std::vector<strata::core::SessionState*> fslots = {&ss, &flex_neg_ss};
++                    if (!ver.init_slots(fslots, err)) {
++                        std::printf("ERR flex init_slots: %s\n", err.c_str());
++                        std::fflush(stdout);
++                        return 1;
++                    }
++                    strata::kernels::SamplerParams greedy_sp{};
++                    greedy_sp.greedy = true;
++                    ver.set_slot_sampling(0, greedy_sp);
++                    ver.set_slot_sampling(1, greedy_sp);
++                    flex_slots_ready = true;
++                }
++                strata::core::session_zero(flex_neg_ss, g, nullptr, main_cs);
++                cudaStreamSynchronize(main_stream);
++                flex_neg_ss.ple_prev[0] = -1;
++                flex_neg_ss.ple_prev[1] = -1;
++                flex_neg_ss.ple_token = -1;
++                const int64_t M = (int64_t) req_flex_neg_ids.size();
++                if (M > flex_neg_ss.max_cells) {
++                    std::printf("ERR flex neg prompt (%lld) exceeds max_cells (%lld)\n",
++                                (long long) M, (long long) flex_neg_ss.max_cells);
++                    std::fflush(stdout);
++                    return 1;
++                }
++                flex_last_logits.assign((size_t) ver.vocab(), 0.0f);
++                flex_clean_logits.assign((size_t) ver.vocab(), 0.0f);
++                std::vector<int32_t> neg_ids_32(req_flex_neg_ids.begin(), req_flex_neg_ids.end());
++                const int max_batch_w = std::max(1, std::min(S, strata::kernels::kVerifyMaxT));
++                std::vector<int> neg_rows((size_t) max_batch_w, 1);
++                std::vector<int64_t> neg_pos_v((size_t) max_batch_w, 0);
++                std::vector<int32_t> neg_out((size_t) max_batch_w, 0);
++                for (int64_t q = 0; q < M;) {
++                    const int wT = (int) std::min<int64_t>(max_batch_w, M - q);
++                    for (int t = 0; t < wT; ++t) neg_pos_v[(size_t) t] = q + t;
++                    if (!ver.run_slot_rows(neg_rows.data(), wT, neg_ids_32.data() + q, neg_pos_v.data(),
++                                           win_pool_fn, win_pool_user, neg_out.data(), err) || drive.d.failed) {
++                        std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
++                        std::fflush(stdout);
++                        return 1;
++                    }
++                    if (q + wT == M) {
++                        if (!ver.copy_logits(wT - 1, flex_last_logits.data())) {
++                            std::printf("ERR flex copy_logits failed\n");
++                            std::fflush(stdout);
++                            return 1;
++                        }
++                    }
++                    if (!ver.commit_slots(err)) {
++                        std::printf("ERR %s\n", err.c_str());
++                        std::fflush(stdout);
++                        return 1;
++                    }
++                    q += wT;
++                }
++                flex_neg_pos = M;
++                std::fprintf(stderr, "[flex] prefilled %lld neg tokens into GPU slot 1 (lambda=%g, alpha=%g)\n",
++                             (long long) M, (double) req_flex_lambda, (double) req_flex_alpha);
++            }
+             int64_t resume = 0;
+             bool from_live = false;
+-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
++            if (!flex_on && o.prompt_cache > 0 && want_cvec == cvec_cached) {
+                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
+                 for (const ConvCheckpoint& c : checks)
+                     if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
+@@ -20434,7 +20743,7 @@ int main(int argc, char** argv) {
+             // --pipeline-windows, testing: STRATA_PIPELINE_SWITCH=<file> is read at every request, "pw=<0|1|2>
+             // theta=<f> hit=<f> lazy=<0|1> force_miss=<k> short_read=<n>" - an A/B of the pipelined and the serial
+             // loops (and forced rollbacks) on one server, with the same expert placement
+-            int pl_pw = pipe ? o.pipeline_windows : 0;
++            int pl_pw = (pipe && !flex_on) ? o.pipeline_windows : 0;
+             // The gate of a speculative window.  By default it is launched when the share of windows like it that were
+             // on the path - counted in this process, by the chain's own estimate (pl_cal in the decode loop) - is at
+             // least STRATA_PIPELINE_HIT_MIN (0.35: a window off the path costs its card's time and, on a power-capped
+@@ -21853,6 +22162,7 @@ int main(int argc, char** argv) {
+             std::fflush(stdout);
+             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
+             // tokens from merge_at on, the last one's output its first token)
++            if (flex_on) merge_at = -1;
+             const int merge_T = merge_at >= 0 && !cancelled ? (int) (n - merge_at) : 0;
+             int64_t p = merge_T > 0 ? merge_at : n - 1;
+             int32_t x = (int32_t) ids[(size_t) p];
+@@ -22875,7 +23185,211 @@ int main(int argc, char** argv) {
+             auto draft_df2 = [&](int) -> bool { return false; };
+ #endif
+             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
++            std::mt19937_64 flex_rng(req_seed ? (uint64_t) req_seed
++                                              : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count());
++            bool flex_active = flex_on;
++            const bool flex_mtp_on = flex_on && use_mtp && !req_df2 && req_temperature == 0.0f &&
++                                     !o.no_placeholder_drafts && req_logprobs < 0;
++            const int flex_max_T = std::max(1, std::min<int>({S / 2, S_mtp, strata::kernels::kVerifyMaxT / 2}));
++            int flex_T = 1;
++            auto flex_next_T = [&](int64_t p_next, int64_t neg_next) -> int {
++                int n_dr = 0;
++                while (1 + n_dr < flex_max_T &&
++                       p_next + 1 + n_dr <= o.max_context &&
++                       neg_next + 1 + n_dr <= flex_neg_ss.max_cells &&
++                       (req_spec_min_p <= 0.0 || dprob[(size_t) n_dr] >= (float) req_spec_min_p)) {
++                    ++n_dr;
++                }
++                return 1 + n_dr;
++            };
+             while (!pl_ran && !cancelled && produced_n < cap_now()) {
++                if (flex_active) {
++                    const auto decode_pool_fn = win_pool_fn;
++                    const int n_v = (int) ver.vocab();
++                    if (first_window) {
++                        if (!ver.run(1, &x, p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
++                            exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
++                            std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
++                            return 1;
++                        }
++                        if (!ver.copy_logits(0, flex_clean_logits.data())) {
++                            std::printf("ERR flex copy_logits failed\n");
++                            return 1;
++                        }
++                        if (!ver.commit(1, err) || !ver.wait_commit(err)) {
++                            exit_if_gpu_fatal(err);
++                            std::printf("ERR %s\n", err.c_str());
++                            return 1;
++                        }
++                        if (nonfinite_hit(ver, "first decode")) {
++                            finish = "nonfinite";
++                            break;
++                        }
++                        first_window = false;
++                        int32_t tok = 0;
++                        if (req_temperature <= 0.0f) {
++                            tok = flex_combine_greedy(flex_clean_logits.data(), flex_last_logits.data(), n_v,
++                                                      req_flex_lambda, req_flex_alpha);
++                        } else {
++                            float max_c = -std::numeric_limits<float>::infinity();
++                            for (int v = 0; v < n_v; ++v) {
++                                if (flex_clean_logits[(size_t) v] > max_c) max_c = flex_clean_logits[(size_t) v];
++                            }
++                            const float thresh = (req_flex_alpha > 0.0f)
++                                ? (max_c + std::log(req_flex_alpha))
++                                : -std::numeric_limits<float>::infinity();
++                            for (int v = 0; v < n_v; ++v) {
++                                if (flex_clean_logits[(size_t) v] < thresh) {
++                                    flex_clean_logits[(size_t) v] = -std::numeric_limits<float>::infinity();
++                                } else {
++                                    flex_clean_logits[(size_t) v] = (1.0f + req_flex_lambda) * flex_clean_logits[(size_t) v]
++                                                                  - req_flex_lambda * flex_last_logits[(size_t) v];
++                                }
++                            }
++                            tok = flex_sample_logits(flex_clean_logits, n_v,
++                                                     req_temperature, req_top_k, req_top_p, req_min_p, flex_rng);
++                        }
++                        consumed.push_back(x);
++                        std::printf("T %d\n", (int) tok);
++                        std::fflush(stdout);
++                        if (hold_on && (int64_t) tok == req_hold_id) hold_on = false;
++                        if (think_phase && (int64_t) tok == req_think_end_id) end_think_phase();
++                        if (dump_on) dump_ids.push_back(tok);
++                        if (sfx_on) sfx.append(tok);
++                        strata::core::progress_beat();
++                        ++produced_n;
++                        ++rounds;
++                        const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) tok) != o.eos_ids.end();
++                        if (eos) { finish = "stop"; break; }
++                        if (stop_req.load()) { finish = "cancel"; break; }
++                        if (produced_n >= cap_now()) break;
++                        const bool flex_done_now = (req_flex_max_tokens > 0 && produced_n >= req_flex_max_tokens);
++                        if (flex_mtp_on || (flex_done_now && use_mtp && !req_df2)) {
++                            outv[0] = tok;
++                            if (hist_n > 0 && mtp.coupled())
++                                mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), tok);
++                            if (!mtp.draft_long(1, outv.data(), p, 0, drafts.data(), err, dprob.data(), (float) req_spec_min_p)) {
++                                std::printf("ERR %s\n", err.c_str());
++                                return 1;
++                            }
++                            if (!flex_done_now) flex_T = flex_next_T(p + 1, flex_neg_pos);
++                        }
++                        if (flex_done_now) {
++                            flex_active = false;
++                            std::fprintf(stderr, "[flex] reached flex_max_tokens=%lld, switching to native MTP decode\n",
++                                         (long long) req_flex_max_tokens);
++                        }
++                        x = tok;
++                        p += 1;
++                        continue;
++                    }
++                    const int T_w = flex_mtp_on ? flex_T : 1;
++                    int flex_rows[strata::kernels::kVerifyMaxT];
++                    int32_t flex_toks[strata::kernels::kVerifyMaxT];
++                    int64_t flex_pos[strata::kernels::kVerifyMaxT];
++                    int32_t flex_out[strata::kernels::kVerifyMaxT];
++                    for (int j = 0; j < T_w; ++j) {
++                        const int32_t tj = (j == 0) ? x : drafts[(size_t) j - 1];
++                        flex_rows[j] = 0;
++                        flex_toks[j] = tj;
++                        flex_pos[j] = p + j;
++                        flex_rows[T_w + j] = 1;
++                        flex_toks[T_w + j] = tj;
++                        flex_pos[T_w + j] = flex_neg_pos + j;
++                    }
++                    if (!ver.run_slot_rows(flex_rows, 2 * T_w, flex_toks, flex_pos, decode_pool_fn, win_pool_user, flex_out, err) || drive.d.failed) {
++                        exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
++                        std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
++                        return 1;
++                    }
++                    bool flex_nf = false;
++                    for (int r = 0; r < 2 * T_w; ++r) flex_nf = flex_nf || ver.nonfinite_in(r);
++                    if (flex_nf) {
++                        finish = "nonfinite";
++                        break;
++                    }
++                    int a = 0;
++                    bool eos = false;
++                    for (int j = 0; j < T_w; ++j) {
++                        if (!ver.copy_logits(j, flex_clean_logits.data()) ||
++                            !ver.copy_logits(T_w + j, flex_last_logits.data())) {
++                            std::printf("ERR flex batch copy_logits failed\n");
++                            return 1;
++                        }
++                        int32_t tok = 0;
++                        if (req_temperature <= 0.0f) {
++                            tok = flex_combine_greedy(flex_clean_logits.data(), flex_last_logits.data(), n_v,
++                                                      req_flex_lambda, req_flex_alpha);
++                        } else {
++                            float max_c = -std::numeric_limits<float>::infinity();
++                            for (int v = 0; v < n_v; ++v) {
++                                if (flex_clean_logits[(size_t) v] > max_c) max_c = flex_clean_logits[(size_t) v];
++                            }
++                            const float thresh = (req_flex_alpha > 0.0f)
++                                ? (max_c + std::log(req_flex_alpha))
++                                : -std::numeric_limits<float>::infinity();
++                            for (int v = 0; v < n_v; ++v) {
++                                if (flex_clean_logits[(size_t) v] < thresh) {
++                                    flex_clean_logits[(size_t) v] = -std::numeric_limits<float>::infinity();
++                                } else {
++                                    flex_clean_logits[(size_t) v] = (1.0f + req_flex_lambda) * flex_clean_logits[(size_t) v]
++                                                                  - req_flex_lambda * flex_last_logits[(size_t) v];
++                                }
++                            }
++                            tok = flex_sample_logits(flex_clean_logits, n_v,
++                                                     req_temperature, req_top_k, req_top_p, req_min_p, flex_rng);
++                        }
++                        outv[(size_t) j] = tok;
++                        a = j;
++                        eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) tok) != o.eos_ids.end();
++                        if (j + 1 >= T_w || eos || produced_n + (j + 1) >= cap_now() || tok != drafts[(size_t) j]) {
++                            break;
++                        }
++                    }
++                    const int flex_keep[2] = {a + 1, a + 1};
++                    if (!ver.commit_slot_prefixes(flex_keep, err)) {
++                        exit_if_gpu_fatal(err);
++                        std::printf("ERR %s\n", err.c_str());
++                        return 1;
++                    }
++                    flex_neg_pos += (a + 1);
++                    eos = false;
++                    for (int i = 0; i <= a && produced_n < cap_now() && !eos; ++i) {
++                        const int32_t tok = outv[(size_t) i];
++                        consumed.push_back(flex_toks[i]);
++                        std::printf("T %d\n", (int) tok);
++                        if (hold_on && (int64_t) tok == req_hold_id) hold_on = false;
++                        if (think_phase && (int64_t) tok == req_think_end_id) end_think_phase();
++                        if (dump_on) dump_ids.push_back(tok);
++                        if (sfx_on) sfx.append(tok);
++                        strata::core::progress_beat();
++                        ++produced_n;
++                        eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) tok) != o.eos_ids.end();
++                    }
++                    std::fflush(stdout);
++                    ++rounds;
++                    if (eos) { finish = "stop"; break; }
++                    if (stop_req.load()) { finish = "cancel"; break; }
++                    if (produced_n >= cap_now()) break;
++                    const bool flex_done_now = (req_flex_max_tokens > 0 && produced_n >= req_flex_max_tokens);
++                    if (flex_mtp_on || (flex_done_now && use_mtp && !req_df2)) {
++                        if (hist_n > 0 && mtp.coupled())
++                            mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), outv[(size_t) a]);
++                        if (!mtp.draft_long(T_w, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p)) {
++                            std::printf("ERR %s\n", err.c_str());
++                            return 1;
++                        }
++                        if (!flex_done_now) flex_T = flex_next_T(p + a + 1, flex_neg_pos);
++                    }
++                    if (flex_done_now) {
++                        flex_active = false;
++                        std::fprintf(stderr, "[flex] reached flex_max_tokens=%lld, switching to native MTP decode\n",
++                                     (long long) req_flex_max_tokens);
++                    }
++                    x = outv[(size_t) a];
++                    p += (a + 1);
++                    continue;
++                }
+                 int T = 1;
+                 policy.set_context(p);
+                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
+@@ -23615,8 +24129,8 @@ int main(int argc, char** argv) {
+                 live.swap(consumed);
+                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
+                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+-                if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
+-            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
++                if (nf_hit || flex_on) live_ok = false;   // #879 (the next request's start drops the rest)
++            } else if (!nf_hit && !flex_on && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
+                        pp_reached <= (int64_t) cur.size()) {
+                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
+                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 88fc5ef..35d378a 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -1633,6 +1633,24 @@ class StrataEngine:
+             if ids:
+                 # only these ids are printed; the engine's comma-separated list, renormalised below
+                 keys += " allowed=" + ",".join(str(i) for i in ids)
++        wss_scale = sampling.get("wss_scale")
++        if isinstance(wss_scale, (int, float)) and not isinstance(wss_scale, bool) and float(wss_scale) > 0.0:
++            keys += f" wss_scale={float(wss_scale)!r}"
++        wss_seed = sampling.get("wss_seed")
++        if isinstance(wss_seed, int) and not isinstance(wss_seed, bool) and wss_seed >= 0:
++            keys += f" wss_seed={wss_seed}"
++        flex_lambda = sampling.get("flex_lambda")
++        if isinstance(flex_lambda, (int, float)) and not isinstance(flex_lambda, bool) and float(flex_lambda) > 0.0:
++            keys += f" flex_lambda={float(flex_lambda)!r}"
++        flex_alpha = sampling.get("flex_alpha")
++        if isinstance(flex_alpha, (int, float)) and not isinstance(flex_alpha, bool) and float(flex_alpha) >= 0.0:
++            keys += f" flex_alpha={float(flex_alpha)!r}"
++        flex_max_tokens = sampling.get("flex_max_tokens")
++        if isinstance(flex_max_tokens, int) and not isinstance(flex_max_tokens, bool) and flex_max_tokens > 0:
++            keys += f" flex_max_tokens={flex_max_tokens}"
++        flex_neg_ids = sampling.get("_flex_neg_ids")
++        if isinstance(flex_neg_ids, list) and flex_neg_ids:
++            keys += " flex_neg_ids=" + ",".join(str(int(i)) for i in flex_neg_ids)
+         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+ 
+     @staticmethod
+@@ -2319,7 +2337,16 @@ class StrataEngine:
+                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
+                 with self.slot_cv:
+                     alone = not any(self.slot_busy) and self.waiting == 0
+-                if getattr(self, "inkling_engine", False) and self.batch > 1:
++                _wss_on = (isinstance((sampling or {}).get("wss_scale"), (int, float))
++                           and not isinstance((sampling or {}).get("wss_scale"), bool)
++                           and float(sampling["wss_scale"]) > 0.0)
++                _flex_on = (isinstance((sampling or {}).get("flex_lambda"), (int, float))
++                            and not isinstance((sampling or {}).get("flex_lambda"), bool)
++                            and float(sampling["flex_lambda"]) > 0.0
++                            and bool((sampling or {}).get("_flex_neg_ids")))
++                if _wss_on or _flex_on:
++                    solo = alone
++                elif getattr(self, "inkling_engine", False) and self.batch > 1:
+                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
+                 else:
+                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+@@ -8779,6 +8806,15 @@ def make_handler(svc: Service):
+             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+             cancel = threading.Event()
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
++            flex_neg_messages = req.get("flex_neg_messages")
++            flex_neg_prompt = req.get("flex_neg_prompt")
++            if isinstance(flex_neg_messages, list) and flex_neg_messages:
++                neg_msgs, neg_tools, neg_kw = openai_to_messages({**req, "messages": flex_neg_messages})
++                require_messages(neg_msgs)
++                req["_flex_neg_ids"] = svc.encode_prompt(neg_msgs, tools if neg_tools is None else neg_tools,
++                                                         kw if not neg_kw else neg_kw)
++            elif isinstance(flex_neg_prompt, str) and flex_neg_prompt:
++                req["_flex_neg_ids"] = svc.tok.encode(flex_neg_prompt, parse_special=True)
+             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index ca6ceaf..1e4f311 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -605,7 +605,8 @@ def check_request_sampling(req) -> None:
+             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
+     for key, integer in (("temperature", False), ("thinking_temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
+                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
+-                         ("penalty_last_n", True), ("seed", True)):
++                         ("penalty_last_n", True), ("seed", True),
++                         ("wss_scale", False), ("wss_seed", True), ("flex_lambda", False), ("flex_alpha", False), ("flex_max_tokens", True)):
+         value = (req or {}).get(key)
+         if value is None:
+             continue
