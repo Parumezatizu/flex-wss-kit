@@ -65,6 +65,19 @@ Across **Full MBPP+ ($378$)**, **Full HumanEval+ ($164$)**, and **Full MATH-500 
 
 ---
 
+## When to Use (Scope & Honest Limitations)
+
+`flex-wss-kit` is designed for **test-time retry / exploration**, not as a passive drop-in boost for single-turn casual chat:
+
+- **Failure signal required for FLEx**: The inference engine itself does not judge whether an answer is right or wrong. By default (`wss_scale=0`, `flex_lambda=0`), the server behaves as a standard OpenAI-compatible server. `proxy/flex_wss_proxy.py` likewise does not evaluate correctness — it is a transparent adapter that injects WSS/FLEx parameters set via `/_control` into unmodified clients.
+- **Best practical use cases**:
+  1. **Verifier-guided agents & coding/math loops**: Automatically trigger `WSS + FLEx` whenever unit tests, compilers, linters, or math/CTF checkers fail, passing the failed attempt in `flex_neg_messages`.
+  2. **Chat UI "Regenerate" buttons**: A user clicking *Regenerate* is itself a failure signal — passing the rejected response in `flex_neg_messages` with `wss_scale > 0` prevents repeating the same bad answer.
+  3. **Best-of-N / Majority Voting (no verifier needed)**: Use `Norm-Layer WSS` alone across multiple seeds to diversify greedy candidates before reranking or voting.
+- **Self-hosted only**: Because Norm-Layer WSS perturbs normalization weights and FLEx extrapolates full-vocabulary logits, it requires a self-hosted engine (`llama.cpp`, `Strata`, or `vLLM`) and cannot be applied on top of closed commercial APIs.
+
+---
+
 ## Repository Layout
 
 ```
