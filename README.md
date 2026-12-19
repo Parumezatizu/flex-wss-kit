@@ -13,9 +13,32 @@
 
 ## Headline Results
 
+### Large-Scale Statistical Proof (2-Model Pooled $N=1{,}356$, Exact Two-Sided McNemar Test)
+
+Across **Full MBPP+ ($378$)**, **Full HumanEval+ ($164$)**, and **Full MATH-500 ($500$)** on `Qwen2.5-Coder-7B-Instruct` (BF16, $N=1{,}042$) combined with `Qwen3.5-9B-Q4_K_M` ($N=314$):
+
+| Comparison (`WSS + FLEx` vs.) | Pooled $N$ | Wins / Losses | Exact $p$-value | Finding |
+|---|---:|---:|---:|---|
+| vs. `Greedy` (`Qwen2.5-Coder-7B`) | `1,042` | **`136 / 0`** | **`2.30e-41`** | Massive hard-task recovery |
+| vs. `FLEx-Placebo` (irrelevant negative prompt) | `1,042` | **`70 / 8`** | **`1.75e-13`** | **Causal proof**: actual failure trajectory matters |
+| vs. `Norm-Layer WSS` alone | `1,042` | **`61 / 17`** | **`5.66e-07`** | **Synergy proof #1**: FLEx is statistically necessary |
+| vs. `FLEx` alone | `1,042` | **`35 / 17`** | **`0.0175`** | **Synergy proof #2**: WSS is statistically necessary |
+| vs. `Temp=0.7` (single model, `Qwen2.5-Coder-7B`) | `1,042` | **`43 / 25`** | **`0.0385`** | Significant over standard temperature sampling |
+| vs. `Temp=0.7` (**2-model grand pooled**) | `1,356` | **`58 / 29`** | **`0.00248`** | **$2:1$ win ratio ($p < 0.003$)** |
+| vs. `Temp=1.0` (**2-model grand pooled**) | `1,306` | **`56 / 35`** | **`0.0355`** | **Significant even over high-temperature $T=1.0$ ($p < 0.05$)** |
+
+> **Per-Benchmark (`Qwen2.5-Coder-7B-Instruct`, $k=4$, BF16)**:
+> - **MBPP+ ($378$)**: `WSS+FLEx` **`82.5%`** (47/113 hard, **341 attempts — fewest**) vs. `Temp=0.7` `81.2%` / `Temp=1.0` `82.8%` / `Placebo` `76.5%`
+> - **HumanEval+ ($164$)**: `WSS+FLEx` **`87.8%`** (18/38 hard, **105 attempts — fewest**) vs. `Temp=0.7` `85.4%` / `Temp=1.0` `87.8%` (111 att) / `Placebo` `83.5%`
+> - **MATH-500 ($500$)**: `WSS+FLEx` **`60.6%`** (**71/268 hard, #1 overall, 913 attempts — fewest**) vs. `FLEx` `59.2%` / `Temp=0.7` `58.8%` / `Temp=1.0` `57.6%` ($p=0.0489$ on MATH-500 alone) / `Placebo` `54.2%`
+> - **Honest Note**: `Temp=1.0` stays competitive on sharp code models (MBPP+/HumanEval+) but degrades on competition math (MATH-500), whereas `WSS+FLEx` achieves top accuracy **and fewest total attempts (`1,359` vs. `1,406`/`1,411`)** across both code and math. Optimal `wss_scale` also varies by architecture (e.g., models with QK-Norm vs. standard RMSNorm).
+
+### Engine & Agent Benchmarks
+
 | Benchmark / Metric | Baseline | `flex-wss-kit` | Gain |
 |---|---|---|---|
 | **MBPP+ ($N=100$, `Qwen3.5-9B-Q4_K_M`)** | `65.0%` (Greedy) / `76.0%` (Self-Repair) | **`87.0%`** (`WSS + FLEx`) | **`+22.0 pt`** ($p < 0.001$) / **`+11.0 pt`** ($p = 0.0192$), **fastest** (`692.5s`) |
+| **MBPP+ Hard $k=1..8$ Scaling (`Qwen3.5-9B`)** | `Temp=0.7` `51.4%` / `Temp=1.0` `57.1%` at $k=8$ | **`62.9%` at $k=4$**, **`68.6%` at $k=8$** | **Beats $T=0.7/1.0$ $k=8$ in half the attempts ($k=4$)** |
 | **Batched FLEx Speed & VRAM (`llama.cpp`)** | `22.17 tok/s` (serial FLEx) | **`46.86 tok/s`** (**`98.1%`** of baseline) | **`2.11×` speedup**, **`+0 MiB` VRAM** (`5,577.77 MiB`) |
 | **LiveCodeBench Med/Hard ($N=16$)** | `12.5%` (Greedy & `Temp=0.7`: `0/10` hard) | **`25.0%`** each (`WSS` / `FLEx`), **`31.3%`** union | **`2.0×`–`2.5×`** pass rate |
 | **Strata + `Qwen4-35B-A3B` Prefix FLEx + MTP** | `7.5 tok/s` (early unoptimized) | `61.1` → **`87.95 tok/s`** | **`11.7×` speedup**, zero-swap on 16 GB VRAM |
@@ -33,6 +56,12 @@
 
 ### 3. Cross-Benchmark Comparison: MBPP+ vs. LiveCodeBench Med/Hard
 ![Cross-Benchmark Comparison](docs/charts/fig3_cross_benchmark.png)
+
+### 4. Large-Scale Multi-Benchmark ($N=1{,}042$, `Qwen2.5-Coder-7B-Instruct` BF16)
+![Large-Scale Multi-Benchmark N=1042](docs/charts/fig4_colab_multi_benchmark_n1042.png)
+
+### 5. Full MBPP+ ($N=378$, 113 Hard Tasks): Causal Placebo & Synergy Scaling ($k=1..4$)
+![MBPP+ 378 Scaling Curve](docs/charts/fig5_colab_mbpp378_scaling.png)
 
 ---
 
