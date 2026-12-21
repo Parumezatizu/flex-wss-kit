@@ -101,7 +101,7 @@ index 4afe7ca..66f9dfb 100644
  #include <numeric>
  #include <regex>
  #include <sstream>
-@@ -3774,6 +3775,70 @@ void llama_model_free(llama_model * model) {
+@@ -3774,6 +3775,73 @@ void llama_model_free(llama_model * model) {
      delete model;
  }
  
@@ -118,6 +118,9 @@ index 4afe7ca..66f9dfb 100644
 +                continue;
 +            }
 +            if (name.find("norm") == std::string::npos) {
++                continue;
++            }
++            if (name.size() < 7 || name.compare(name.size() - 7, 7, ".weight") != 0) {
 +                continue;
 +            }
 +            const size_t n_elem = ggml_nelements(t);
@@ -286,7 +289,7 @@ index 224986e..4a59133 100644
          }
  
          // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
-@@ -2150,6 +2187,61 @@ private:
+@@ -2150,6 +2187,68 @@ private:
  
          slot.task = std::make_unique<const server_task>(std::move(task));
  
@@ -299,48 +302,55 @@ index 224986e..4a59133 100644
 +        if (slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
 +                slot.task->params.sampling.flex_lambda > 0.0f &&
 +                !slot.task->flex_neg_tokens.empty()) {
-+            slot.flex_active = true;
-+            slot.flex_seq_id = params_base.n_parallel + slot.id;
-+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.flex_seq_id, -1, -1);
-+
++            const int32_t n_ctx_total = (int32_t) llama_n_ctx(ctx_tgt);
++            const int32_t n_clean = (int32_t) slot.task->tokens.size();
 +            const int32_t n_neg = (int32_t) slot.task->flex_neg_tokens.size();
-+            const int32_t n_batch_max = std::max<int32_t>(1, (int32_t) llama_n_batch(ctx_tgt));
-+            for (int32_t offset = 0; offset < n_neg; offset += n_batch_max) {
-+                const int32_t chunk = std::min(n_batch_max, n_neg - offset);
-+                llama_batch fbatch = llama_batch_init(chunk, 0, 1);
-+                for (int32_t j = 0; j < chunk; ++j) {
-+                    const int32_t pos = offset + j;
-+                    fbatch.token[j]     = slot.task->flex_neg_tokens[pos];
-+                    fbatch.pos[j]       = pos;
-+                    fbatch.n_seq_id[j]  = 1;
-+                    fbatch.seq_id[j][0] = slot.flex_seq_id;
-+                    fbatch.logits[j]    = (pos == n_neg - 1) ? 1 : 0;
-+                }
-+                fbatch.n_tokens = chunk;
-+                const int rc = llama_decode(ctx_tgt, fbatch);
-+                llama_batch_free(fbatch);
-+                if (rc != 0) {
-+                    SRV_ERR("flex: llama_decode failed during negative prefill (rc=%d)\n", rc);
-+                    slot.flex_active = false;
-+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.flex_seq_id, -1, -1);
-+                    break;
-+                }
-+            }
++            if (n_neg <= 0 || n_clean + n_neg >= n_ctx_total) {
++                SRV_ERR("flex: skipping negative prefill (n_clean=%d + n_neg=%d >= n_ctx=%d)\n",
++                        n_clean, n_neg, n_ctx_total);
++            } else {
++                slot.flex_active = true;
++                slot.flex_seq_id = params_base.n_parallel + slot.id;
++                llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.flex_seq_id, -1, -1);
 +
-+            if (slot.flex_active) {
-+                const int n_vocab = llama_vocab_n_tokens(vocab);
-+                const float * neg_logits = llama_get_logits_ith(ctx_tgt, -1);
-+                if (neg_logits != nullptr && n_vocab > 0) {
-+                    slot.flex_last_logits.assign(neg_logits, neg_logits + n_vocab);
-+                    slot.flex_n_past = n_neg;
-+                    SRV_INF("flex: prefilled %d neg tokens on seq %d (lambda=%.3f, alpha=%.4f)\n",
-+                            slot.flex_n_past, slot.flex_seq_id,
-+                            slot.task->params.sampling.flex_lambda,
-+                            slot.task->params.sampling.flex_alpha);
-+                } else {
-+                    SRV_ERR("flex: failed to read negative prefill logits\n");
-+                    slot.flex_active = false;
-+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.flex_seq_id, -1, -1);
++                const int32_t n_batch_max = std::max<int32_t>(1, (int32_t) llama_n_batch(ctx_tgt));
++                for (int32_t offset = 0; offset < n_neg; offset += n_batch_max) {
++                    const int32_t chunk = std::min(n_batch_max, n_neg - offset);
++                    llama_batch fbatch = llama_batch_init(chunk, 0, 1);
++                    for (int32_t j = 0; j < chunk; ++j) {
++                        const int32_t pos = offset + j;
++                        fbatch.token[j]     = slot.task->flex_neg_tokens[pos];
++                        fbatch.pos[j]       = pos;
++                        fbatch.n_seq_id[j]  = 1;
++                        fbatch.seq_id[j][0] = slot.flex_seq_id;
++                        fbatch.logits[j]    = (pos == n_neg - 1) ? 1 : 0;
++                    }
++                    fbatch.n_tokens = chunk;
++                    const int rc = llama_decode(ctx_tgt, fbatch);
++                    llama_batch_free(fbatch);
++                    if (rc != 0) {
++                        SRV_ERR("flex: llama_decode failed during negative prefill (rc=%d)\n", rc);
++                        slot.flex_active = false;
++                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.flex_seq_id, -1, -1);
++                        break;
++                    }
++                }
++
++                if (slot.flex_active) {
++                    const int n_vocab = llama_vocab_n_tokens(vocab);
++                    const float * neg_logits = llama_get_logits_ith(ctx_tgt, -1);
++                    if (neg_logits != nullptr && n_vocab > 0) {
++                        slot.flex_last_logits.assign(neg_logits, neg_logits + n_vocab);
++                        slot.flex_n_past = n_neg;
++                        SRV_INF("flex: prefilled %d neg tokens on seq %d (lambda=%.3f, alpha=%.4f)\n",
++                                slot.flex_n_past, slot.flex_seq_id,
++                                slot.task->params.sampling.flex_lambda,
++                                slot.task->params.sampling.flex_alpha);
++                    } else {
++                        SRV_ERR("flex: failed to read negative prefill logits\n");
++                        slot.flex_active = false;
++                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.flex_seq_id, -1, -1);
++                    }
 +                }
 +            }
 +        }
@@ -356,7 +366,7 @@ index 224986e..4a59133 100644
 +                    {
 +                        const float eff_scale = task.params.sampling.wss_scale;
 +                        uint32_t eff_seed = task.params.sampling.wss_seed;
-+                        if (eff_scale > 0.0f && eff_seed == LLAMA_DEFAULT_SEED) {
++                        if (eff_scale > 0.0f && (eff_seed == 0 || eff_seed == LLAMA_DEFAULT_SEED)) {
 +                            eff_seed = std::random_device{}();
 +                        }
 +                        if (eff_scale != last_wss_scale || (eff_scale > 0.0f && eff_seed != last_wss_seed)) {

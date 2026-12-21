@@ -9,30 +9,74 @@ Supports both streaming SSE and non-streaming /v1/chat/completions.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
+MAX_REQUEST_BYTES = 32 * 1024 * 1024
+MAX_LATENCY_SAMPLES = 1000
+
 DEFAULT_CONTROL = {
     "temperature": None,
-    "wss_scale": 0.0,
-    "wss_seed": 0,
-    "flex_lambda": 0.0,
-    "flex_alpha": 0.01,
+    "wss_scale": None,
+    "wss_seed": None,
+    "flex_lambda": None,
+    "flex_alpha": None,
     "flex_neg_prefix_messages": [],
     "flex_only_first_turn": True,
-    "flex_max_tokens": 0,
+    "flex_max_tokens": None,
 }
+
+
+def _validate_control_patch(payload: object) -> dict:
+    """Validate `/_control` updates so invalid input cannot poison subsequent requests."""
+    if not isinstance(payload, dict):
+        raise ValueError("Control payload must be a JSON object")
+    cleaned: dict = {}
+    for key, val in payload.items():
+        if key not in DEFAULT_CONTROL:
+            continue
+        if key in ("temperature", "wss_scale", "flex_lambda", "flex_alpha"):
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError(f"{key} must be a number or null")
+                val = float(val)
+            cleaned[key] = val
+        elif key in ("wss_seed", "flex_max_tokens"):
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError(f"{key} must be an integer or null")
+            cleaned[key] = val
+        elif key == "flex_only_first_turn":
+            if not isinstance(val, bool):
+                raise ValueError("flex_only_first_turn must be a boolean")
+            cleaned[key] = val
+        elif key == "flex_neg_prefix_messages":
+            if val is None:
+                val = []
+            if not isinstance(val, list) or not all(isinstance(m, dict) for m in val):
+                raise ValueError("flex_neg_prefix_messages must be a list of message objects")
+            cleaned[key] = list(val)
+    return cleaned
+
+
+def _validate_upstream_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported upstream URL (expected http/https): {url!r}")
+    return url.rstrip("/")
 
 
 class ProxyState:
     def __init__(self, upstream: str) -> None:
-        self.upstream = upstream.rstrip("/")
+        self.upstream = _validate_upstream_url(upstream)
         self.lock = threading.Lock()
         self.control = dict(DEFAULT_CONTROL)
         self.stats = {
@@ -44,15 +88,14 @@ class ProxyState:
             "flex_skipped_turns": 0,
             "errors": 0,
             "last_injected_params": {},
-            "streaming_latencies_ms": [],
-            "non_streaming_latencies_ms": [],
+            "streaming_latencies_ms": deque(maxlen=MAX_LATENCY_SAMPLES),
+            "non_streaming_latencies_ms": deque(maxlen=MAX_LATENCY_SAMPLES),
         }
 
-    def update_control(self, payload: dict) -> dict:
+    def update_control(self, payload: object) -> dict:
+        cleaned = _validate_control_patch(payload)
         with self.lock:
-            for key in DEFAULT_CONTROL:
-                if key in payload:
-                    self.control[key] = payload[key]
+            self.control.update(cleaned)
             return dict(self.control)
 
     def get_control(self) -> dict:
@@ -87,11 +130,24 @@ class ProxyState:
         with self.lock:
             return {
                 **self.stats,
+                "streaming_latencies_ms": list(self.stats["streaming_latencies_ms"]),
+                "non_streaming_latencies_ms": list(self.stats["non_streaming_latencies_ms"]),
+                "last_injected_params": dict(self.stats["last_injected_params"]),
                 "control": dict(self.control),
             }
 
 
-def inject_chat_params(body: dict, control: dict) -> tuple[dict, dict, bool]:
+def _is_prior_assistant_turn(msg: object) -> bool:
+    """Detect real prior assistant turns while ignoring standard OpenAI few-shot examples."""
+    if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        return False
+    name = msg.get("name")
+    if isinstance(name, str) and name.startswith("example_"):
+        return False
+    return True
+
+
+def inject_chat_params(body: dict, control: dict) -> tuple[dict, dict, bool | None]:
     """Inject WSS/FLEx/temperature parameters into a /v1/chat/completions payload."""
     out = dict(body)
     injected = {}
@@ -100,42 +156,53 @@ def inject_chat_params(body: dict, control: dict) -> tuple[dict, dict, bool]:
         out["temperature"] = control["temperature"]
         injected["temperature"] = control["temperature"]
 
-    wss_scale = float(control.get("wss_scale") or 0.0)
-    wss_seed = int(control.get("wss_seed") or 0)
-    out["wss_scale"] = wss_scale
-    out["wss_seed"] = wss_seed
-    injected["wss_scale"] = wss_scale
-    injected["wss_seed"] = wss_seed
+    if control.get("wss_scale") is not None:
+        wss_scale = float(control["wss_scale"])
+        out["wss_scale"] = wss_scale
+        injected["wss_scale"] = wss_scale
+    if control.get("wss_seed") is not None:
+        wss_seed = int(control["wss_seed"])
+        out["wss_seed"] = wss_seed
+        injected["wss_seed"] = wss_seed
 
-    flex_lambda = float(control.get("flex_lambda") or 0.0)
-    flex_alpha = float(control.get("flex_alpha") or 0.01)
-    flex_max_tokens = int(control.get("flex_max_tokens") or 0)
+    raw_flex_lambda = control.get("flex_lambda")
+    raw_flex_alpha = control.get("flex_alpha")
+    raw_flex_max = control.get("flex_max_tokens")
     neg_prefix = control.get("flex_neg_prefix_messages") or []
     only_first = bool(control.get("flex_only_first_turn", True))
 
     messages = out.get("messages") or []
-    has_assistant = any(isinstance(m, dict) and m.get("role") == "assistant" for m in messages)
+    has_assistant = any(_is_prior_assistant_turn(m) for m in messages)
 
-    flex_injected = False
-    if flex_lambda > 0.0 and neg_prefix:
-        if (not only_first) or (not has_assistant):
-            out["flex_lambda"] = flex_lambda
-            out["flex_alpha"] = flex_alpha
-            out["flex_neg_messages"] = list(neg_prefix)
-            if flex_max_tokens > 0:
-                out["flex_max_tokens"] = flex_max_tokens
-                injected["flex_max_tokens"] = flex_max_tokens
-            injected["flex_lambda"] = flex_lambda
-            injected["flex_alpha"] = flex_alpha
-            injected["flex_neg_messages_len"] = len(neg_prefix)
-            flex_injected = True
+    flex_injected: bool | None = None
+    if raw_flex_lambda is not None:
+        flex_lambda = float(raw_flex_lambda)
+        flex_alpha = float(raw_flex_alpha) if raw_flex_alpha is not None else 0.01
+        flex_max_tokens = int(raw_flex_max) if raw_flex_max is not None else 0
+        if flex_lambda > 0.0 and neg_prefix:
+            if (not only_first) or (not has_assistant):
+                out["flex_lambda"] = flex_lambda
+                out["flex_alpha"] = flex_alpha
+                out["flex_neg_messages"] = list(neg_prefix)
+                if flex_max_tokens > 0:
+                    out["flex_max_tokens"] = flex_max_tokens
+                    injected["flex_max_tokens"] = flex_max_tokens
+                injected["flex_lambda"] = flex_lambda
+                injected["flex_alpha"] = flex_alpha
+                injected["flex_neg_messages_len"] = len(neg_prefix)
+                flex_injected = True
+            else:
+                out["flex_lambda"] = 0.0
+                injected["flex_lambda"] = 0.0
+                flex_injected = False
         else:
             out["flex_lambda"] = 0.0
             injected["flex_lambda"] = 0.0
             flex_injected = False
-    else:
-        out["flex_lambda"] = 0.0
-        injected["flex_lambda"] = 0.0
+    elif raw_flex_alpha is not None:
+        flex_alpha = float(raw_flex_alpha)
+        out["flex_alpha"] = flex_alpha
+        injected["flex_alpha"] = flex_alpha
 
     return out, injected, flex_injected
 
@@ -157,12 +224,22 @@ def make_handler(state: ProxyState):
             self.wfile.write(raw)
 
         def _read_body(self) -> bytes:
-            length = int(self.headers.get("Content-Length", "0") or "0")
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length header") from exc
+            if length < 0:
+                raise ValueError("Negative Content-Length header")
+            if length > MAX_REQUEST_BYTES:
+                raise OverflowError(f"Request body exceeds {MAX_REQUEST_BYTES} bytes")
             return self.rfile.read(length) if length > 0 else b""
 
         def do_GET(self) -> None:
             if self.path == "/_stats":
                 self._send_json(200, state.get_stats())
+                return
+            if self.path == "/_control":
+                self._send_json(200, state.get_control())
                 return
             if self.path == "/health" or self.path.startswith("/v1/"):
                 self._proxy_request("GET")
@@ -172,9 +249,12 @@ def make_handler(state: ProxyState):
         def do_POST(self) -> None:
             if self.path == "/_control":
                 try:
-                    payload = json.loads(self._read_body().decode("utf-8") or "{}")
+                    raw = self._read_body()
+                    payload = json.loads(raw.decode("utf-8") or "{}")
                     updated = state.update_control(payload)
                     self._send_json(200, {"ok": True, "control": updated})
+                except OverflowError as exc:
+                    self._send_json(413, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -185,7 +265,17 @@ def make_handler(state: ProxyState):
 
         def _proxy_request(self, method: str) -> None:
             t0 = time.monotonic()
-            raw_body = self._read_body() if method == "POST" else None
+            try:
+                raw_body = self._read_body() if method == "POST" else None
+            except OverflowError as exc:
+                state.record_request(error=True)
+                self._send_json(413, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                state.record_request(error=True)
+                self._send_json(400, {"error": str(exc)})
+                return
+
             is_chat = method == "POST" and self.path.split("?")[0] == "/v1/chat/completions"
             is_stream = False
             injected = None
@@ -194,11 +284,13 @@ def make_handler(state: ProxyState):
             if is_chat and raw_body:
                 try:
                     parsed = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(parsed, dict):
+                        raise ValueError("Expected JSON object")
                     is_stream = bool(parsed.get("stream", False))
                     modified, injected, flex_injected = inject_chat_params(parsed, state.get_control())
                     raw_body = json.dumps(modified, ensure_ascii=False).encode("utf-8")
                 except Exception as exc:
-                    state.record_request(error=True)
+                    state.record_request(is_chat=True, error=True)
                     self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
                     return
 
@@ -219,6 +311,7 @@ def make_handler(state: ProxyState):
                 method=method,
             )
 
+            headers_sent = False
             try:
                 with urllib.request.urlopen(req, timeout=600) as resp:
                     status = resp.status
@@ -236,17 +329,19 @@ def make_handler(state: ProxyState):
                         self.send_header("Cache-Control", "no-cache")
                         self.send_header("Connection", "close")
                         self.end_headers()
+                        headers_sent = True
+                        self.close_connection = True
                         while True:
                             chunk = resp.read(4096)
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
                             self.wfile.flush()
-                        self.close_connection = True
                     else:
                         data = resp.read()
                         self.send_header("Content-Length", str(len(data)))
                         self.end_headers()
+                        headers_sent = True
                         self.wfile.write(data)
 
                 latency_ms = (time.monotonic() - t0) * 1000.0
@@ -259,14 +354,20 @@ def make_handler(state: ProxyState):
                 )
             except urllib.error.HTTPError as exc:
                 err_body = exc.read()
+                state.record_request(is_chat=is_chat, is_stream=is_stream, error=True)
+                if headers_sent:
+                    self.close_connection = True
+                    return
                 self.send_response(exc.code)
                 self.send_header("Content-Type", exc.headers.get("Content-Type", "application/json"))
                 self.send_header("Content-Length", str(len(err_body)))
                 self.end_headers()
                 self.wfile.write(err_body)
-                state.record_request(is_chat=is_chat, error=True)
             except Exception as exc:
-                state.record_request(is_chat=is_chat, error=True)
+                state.record_request(is_chat=is_chat, is_stream=is_stream, error=True)
+                if headers_sent:
+                    self.close_connection = True
+                    return
                 self._send_json(502, {"error": f"Upstream error: {exc}"})
 
     return ProxyHandler
@@ -344,7 +445,70 @@ def run_self_test() -> int:
         with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
             assert json.loads(r.read().decode())["status"] == "ok"
 
-        # 2. Set /_control
+        # 1b. Client passthrough when /_control fields are at default (None)
+        pt_req = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({
+                "model": "test",
+                "wss_scale": 0.05,
+                "wss_seed": 99,
+                "flex_lambda": 0.3,
+                "flex_neg_messages": [{"role": "user", "content": "prior"}],
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(pt_req, timeout=5) as r:
+            pt_res = json.loads(r.read().decode())["echo_injected"]
+        assert pt_res["wss_scale"] == 0.05
+        assert pt_res["wss_seed"] == 99
+        assert pt_res["flex_lambda"] == 0.3
+        assert len(pt_res["flex_neg_messages"]) == 1
+
+        # 1c. Invalid /_control payload returns HTTP 400 and does not poison state
+        bad_ctrl = urllib.request.Request(
+            f"{base}/_control",
+            data=json.dumps({"wss_scale": "bad-string"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_ctrl, timeout=5)
+            raise AssertionError("Expected HTTP 400 for invalid /_control payload")
+        except urllib.error.HTTPError as err:
+            assert err.code == 400
+
+        # 2. Check explicit flex_alpha=0.0 and few-shot example_assistant handling
+        zero_alpha, _, _ = inject_chat_params(
+            {"messages": [{"role": "user", "content": "hi"}]},
+            {
+                **DEFAULT_CONTROL,
+                "flex_lambda": 0.4,
+                "flex_alpha": 0.0,
+                "flex_neg_prefix_messages": [{"role": "user", "content": "bad"}],
+            },
+        )
+        assert zero_alpha["flex_alpha"] == 0.0
+
+        fewshot_out, _, fewshot_injected = inject_chat_params(
+            {
+                "messages": [
+                    {"role": "user", "name": "example_user", "content": "q"},
+                    {"role": "assistant", "name": "example_assistant", "content": "a"},
+                    {"role": "user", "content": "real"},
+                ]
+            },
+            {
+                **DEFAULT_CONTROL,
+                "flex_lambda": 0.4,
+                "flex_neg_prefix_messages": [{"role": "user", "content": "bad"}],
+                "flex_only_first_turn": True,
+            },
+        )
+        assert fewshot_injected is True and fewshot_out["flex_lambda"] == 0.4
+
+        # Set /_control
         ctrl_req = urllib.request.Request(
             f"{base}/_control",
             data=json.dumps({
@@ -403,9 +567,9 @@ def run_self_test() -> int:
         # 5. Check /_stats
         with urllib.request.urlopen(f"{base}/_stats", timeout=5) as r:
             stats = json.loads(r.read().decode())
-        assert stats["chat_completions_total"] == 2
+        assert stats["chat_completions_total"] == 3
         assert stats["streaming_requests"] == 1
-        assert stats["non_streaming_requests"] == 1
+        assert stats["non_streaming_requests"] == 2
         assert stats["flex_injected_turns"] == 1
         assert stats["flex_skipped_turns"] == 1
 
