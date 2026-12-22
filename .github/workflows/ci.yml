@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check (py_compile)
+        run: python3 -m py_compile proxy/flex_wss_proxy.py vllm/vllm_flex_wss.py
+
+      - name: Run flex_wss_proxy self-test
+        run: python3 proxy/flex_wss_proxy.py --self-test
+
+      - name: Run vllm_flex_wss self-test
+        run: python3 vllm/vllm_flex_wss.py --self-test

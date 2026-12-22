@@ -30,6 +30,8 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Iterable, Sequence
+import urllib.error
+import urllib.request
 
 try:
     import torch  # type: ignore
@@ -326,8 +328,20 @@ class VllmFlexWssEngine:
             }
 
 
-def serve_openai_adapter(engine: VllmFlexWssEngine, host: str = "127.0.0.1", port: int = 8000) -> None:
-    """Minimal OpenAI-compatible HTTP server adapter for vLLM + WSS/FLEx."""
+DEFAULT_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB
+
+
+def make_openai_handler(
+    engine: VllmFlexWssEngine,
+    max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
+):
+    """Create an OpenAI-compatible HTTP request handler for VllmFlexWssEngine.
+
+    Note: Norm-Layer WSS (`flex_lambda <= 0`) is served directly via `engine.llm.chat()`.
+    Interactive HTTP FLEx decoding (`flex_lambda > 0`) returns HTTP 501 Not Implemented
+    in this minimal adapter; use `VllmFlexWssEngine.generate_tokens()` with a custom
+    `step_logits_fn` (or the llama.cpp / Strata backend patches) for FLEx decoding.
+    """
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -351,57 +365,103 @@ def serve_openai_adapter(engine: VllmFlexWssEngine, host: str = "127.0.0.1", por
             if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": "Not found"})
                 return
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
 
-            wss_scale = float(body.get("wss_scale", 0.0) or 0.0)
-            wss_seed = int(body.get("wss_seed", 0) or 0)
-            flex_lambda = float(body.get("flex_lambda", 0.0) or 0.0)
-            flex_alpha = float(body.get("flex_alpha", 0.01) or 0.01)
-            flex_max_tokens = int(body.get("flex_max_tokens", 0) or 0)
-            max_tokens = int(body.get("max_tokens", 256) or 256)
+            raw_len = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length header."}); return
+            if length < 0:
+                self._send_json(400, {"error": "Content-Length must be non-negative."}); return
+            if length > max_body_bytes:
+                self._send_json(
+                    413,
+                    {"error": f"Request body exceeds limit of {max_body_bytes} bytes."},
+                )
+                return
+
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw_body.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
+                return
+
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "Request body must be a JSON object."})
+                return
+
+            try:
+                wss_scale = float(body.get("wss_scale", 0.0) or 0.0)
+                wss_seed = int(body.get("wss_seed", 0) or 0)
+                flex_lambda = float(body.get("flex_lambda", 0.0) or 0.0)
+                flex_alpha = float(body.get("flex_alpha", 0.01) or 0.01)
+                flex_max_tokens = int(body.get("flex_max_tokens", 0) or 0)
+                max_tokens = int(body.get("max_tokens", 256) or 256)
+                temperature = float(body.get("temperature", 0.0) or 0.0)
+            except (TypeError, ValueError) as exc:
+                self._send_json(400, {"error": f"Invalid parameter value: {exc}"})
+                return
+
+            if flex_lambda > 0.0:
+                self._send_json(
+                    501,
+                    {
+                        "error": (
+                            "HTTP FLEx decoding (flex_lambda > 0) is not implemented in this minimal vLLM adapter. "
+                            "Use VllmFlexWssEngine.generate_tokens() with a tokenizer + step_logits_fn, "
+                            "or run the llama.cpp / Strata backend patches."
+                        ),
+                        "received": {
+                            "wss_scale": wss_scale,
+                            "wss_seed": wss_seed,
+                            "flex_lambda": flex_lambda,
+                            "flex_alpha": flex_alpha,
+                            "flex_max_tokens": flex_max_tokens,
+                        },
+                    },
+                )
+                return
 
             if engine.llm is None:
                 self._send_json(503, {"error": "No vLLM LLM instance attached."})
                 return
 
-            # When flex_lambda == 0, apply WSS and delegate directly to vLLM's native .chat()
-            if flex_lambda <= 0.0:
-                from vllm import SamplingParams  # type: ignore
+            # When flex_lambda <= 0, apply WSS and delegate directly to vLLM's native .chat()
+            from vllm import SamplingParams  # type: ignore
 
-                with engine._lock:
-                    engine.apply_wss(wss_scale, wss_seed)
-                    sp = SamplingParams(
-                        temperature=float(body.get("temperature", 0.0)),
-                        max_tokens=max_tokens,
-                    )
-                    outputs = engine.llm.chat(body.get("messages", []), sampling_params=sp)
-                    text = outputs[0].outputs[0].text
-                self._send_json(
-                    200,
-                    {
-                        "id": f"chatcmpl-{int(time.time())}",
-                        "object": "chat.completion",
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-                    },
+            with engine._lock:
+                engine.apply_wss(wss_scale, wss_seed)
+                sp = SamplingParams(
+                    temperature=temperature,
+                    max_tokens=max_tokens,
                 )
-                return
-
+                outputs = engine.llm.chat(body.get("messages", []), sampling_params=sp)
+                text = outputs[0].outputs[0].text
             self._send_json(
-                501,
+                200,
                 {
-                    "error": "Attach a tokenizer + step_logits_fn to VllmFlexWssEngine for interactive FLEx decoding.",
-                    "received": {
-                        "wss_scale": wss_scale,
-                        "wss_seed": wss_seed,
-                        "flex_lambda": flex_lambda,
-                        "flex_alpha": flex_alpha,
-                        "flex_max_tokens": flex_max_tokens,
-                    },
+                    "id": f"chatcmpl-{int(time.time())}",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
                 },
             )
 
-    srv = ThreadingHTTPServer((host, port), Handler)
+    return Handler
+
+
+def serve_openai_adapter(
+    engine: VllmFlexWssEngine,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    max_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
+) -> None:
+    """Minimal OpenAI-compatible HTTP server adapter for vLLM + Norm-Layer WSS.
+
+    Supports Norm-Layer WSS (`flex_lambda <= 0`) via `engine.llm.chat()`. Requests with
+    `flex_lambda > 0` return HTTP 501 Not Implemented (see `make_openai_handler`).
+    """
+    srv = ThreadingHTTPServer((host, port), make_openai_handler(engine, max_body_bytes=max_body_bytes))
     print(f"vllm_flex_wss listening on http://{host}:{port}", flush=True)
     srv.serve_forever()
 
@@ -501,6 +561,40 @@ def run_self_test() -> int:
     assert toks == [1, 1, 0, 2], f"Unexpected prefix-FLEx sequence: {toks}"
     assert meta["flex_steps"] == 2, f"Expected 2 FLEx steps, got {meta['flex_steps']}"
     assert meta["norm_tensors"] == 2
+
+    # 4. Verify HTTP adapter JSON error handling, body size limit, and 501 FLEx constraint
+    http_engine = VllmFlexWssEngine(llm=None)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_openai_handler(http_engine, max_body_bytes=128))
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+            assert json.loads(r.read().decode())["status"] == "ok"
+
+        def _post_expect(data: bytes, expected_code: int) -> dict:
+            req = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req, timeout=5)
+                raise AssertionError(f"Expected HTTP {expected_code}")
+            except urllib.error.HTTPError as err:
+                assert err.code == expected_code, f"Expected {expected_code}, got {err.code}"
+                return json.loads(err.read().decode("utf-8"))
+
+        _post_expect(b"{invalid-json", 400)
+        _post_expect(b"[1, 2, 3]", 400)
+        _post_expect(b"x" * 256, 413)
+        resp_501 = _post_expect(json.dumps({"flex_lambda": 0.4}).encode("utf-8"), 501)
+        assert "not implemented" in resp_501["error"].lower()
+        _post_expect(json.dumps({"flex_lambda": 0.0}).encode("utf-8"), 503)
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
     backend = "PyTorch" if torch is not None else ("NumPy" if np is not None else "pure-Python")
     print(f"vllm_flex_wss.py --self-test ({backend}): PASS")
