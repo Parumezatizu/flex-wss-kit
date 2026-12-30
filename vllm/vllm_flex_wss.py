@@ -21,6 +21,7 @@ Run self-test without GPU or vLLM installed:
 from __future__ import annotations
 
 import argparse
+import functools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -42,15 +43,53 @@ except ImportError:  # pragma: no cover
     np = None  # type: ignore
 
 
-_NORM_PATTERNS = re.compile(r"(^|[._])(norm|ln|rmsnorm|layernorm)([._]|$).*weight$|^.*norm\.weight$", re.IGNORECASE)
+_NORM_SEGMENT_PATTERN = re.compile(
+    r"^(?:[a-z0-9_]*_)?(?:norm|layernorm|rmsnorm)(?:_f)?$|^ln(?:_?\d+|_f|_in|_out)?$",
+    re.IGNORECASE,
+)
 
 
 def _is_norm_weight_name(name: str) -> bool:
     """Return True if a parameter name belongs to a normalization layer weight."""
     low = name.lower()
-    if not low.endswith(".weight") and low != "weight":
+    if low == "weight" or not low.endswith(".weight"):
         return False
-    return "norm" in low or bool(_NORM_PATTERNS.match(low))
+    parts = low.split(".")
+    parent = parts[-2] if len(parts) >= 2 else ""
+    return bool(_NORM_SEGMENT_PATTERN.match(parent))
+
+
+class _ModelWssState:
+    """Per-model worker-local snapshot and perturbation tracking."""
+
+    def __init__(self) -> None:
+        self.snapshots: dict[str, Any] = {}
+        self.initialized: bool = False
+        self.perturbed: bool = False
+        self.last_scale: float = 0.0
+        self.last_seed: int = -1
+
+
+_DICT_MODEL_STATES_LOCK = threading.Lock()
+_DICT_MODEL_STATES: dict[int, tuple[dict[str, Any], _ModelWssState]] = {}
+
+
+def _get_model_wss_state(model: Any) -> _ModelWssState:
+    """Attach state to the worker's model object so RPC serialization cannot desync it."""
+    if isinstance(model, dict):
+        key = id(model)
+        with _DICT_MODEL_STATES_LOCK:
+            entry = _DICT_MODEL_STATES.get(key)
+            if entry is not None and entry[0] is model:
+                return entry[1]
+            state = _ModelWssState()
+            _DICT_MODEL_STATES[key] = (model, state)
+            return state
+    state = getattr(model, "_norm_wss_state", None)
+    if not isinstance(state, _ModelWssState):
+        state = _ModelWssState()
+        setattr(model, "_norm_wss_state", state)
+    return state
 
 
 class NormWssController:
@@ -59,54 +98,62 @@ class NormWssController:
     Lazily snapshots original normalization weights (`*norm*.weight`) on first
     perturbation, applies deterministic Gaussian noise scaled by each tensor's
     RMS, and restores exact original weights when `scale <= 0`.
+
+    State is anchored on each worker's `model` instance so vLLM multi-process
+    `apply_model` RPC serialization and multi-shard TP setups never drift or skip ranks.
     """
 
     def __init__(self, name_filter: Callable[[str], bool] = _is_norm_weight_name) -> None:
         self.name_filter = name_filter
-        self._snapshots: dict[str, Any] = {}
-        self._initialized = False
-        self._perturbed = False
-        self._last_scale: float = 0.0
-        self._last_seed: int = -1
+        self._last_num_tensors: int = 0
 
     @property
     def num_tensors(self) -> int:
-        return len(self._snapshots)
+        return self._last_num_tensors
 
     def _iter_norm_params(self, model: Any) -> Iterable[tuple[str, Any]]:
+        default_filter = self.name_filter is _is_norm_weight_name
         if hasattr(model, "named_parameters"):
-            for name, param in model.named_parameters():
-                if self.name_filter(name):
-                    yield name, param
+            items = model.named_parameters()
         elif isinstance(model, dict):
-            for name, param in model.items():
-                if self.name_filter(name):
-                    yield name, param
+            items = model.items()
         else:
             raise TypeError(f"Unsupported model type for NormWssController: {type(model)}")
 
-    def _ensure_snapshots(self, model: Any) -> None:
-        if self._initialized:
-            return
+        for name, param in items:
+            if not self.name_filter(name):
+                continue
+            if default_filter and hasattr(param, "ndim") and getattr(param, "ndim") != 1:
+                continue
+            yield name, param
+
+    def _ensure_snapshots(self, model: Any) -> _ModelWssState:
+        state = _get_model_wss_state(model)
+        if state.initialized:
+            self._last_num_tensors = len(state.snapshots)
+            return state
         for name, param in self._iter_norm_params(model):
             if torch is not None and isinstance(param, torch.Tensor):
-                self._snapshots[name] = param.detach().clone()
+                state.snapshots[name] = param.detach().clone()
             elif isinstance(param, list):
-                self._snapshots[name] = list(param)
+                state.snapshots[name] = list(param)
             else:
-                self._snapshots[name] = param.copy() if hasattr(param, "copy") else list(param)
-        self._initialized = True
+                state.snapshots[name] = param.copy() if hasattr(param, "copy") else list(param)
+        state.initialized = True
+        self._last_num_tensors = len(state.snapshots)
+        return state
 
     def restore(self, model: Any) -> int:
         """Restore all snapshotted norm weights to their exact original values."""
-        self._ensure_snapshots(model)
-        if not self._perturbed:
-            return self.num_tensors
+        state = self._ensure_snapshots(model)
+        count = len(state.snapshots)
+        if not state.perturbed:
+            return count
 
         no_grad = torch.no_grad() if torch is not None else _nullcontext()
         with no_grad:
             for name, param in self._iter_norm_params(model):
-                orig = self._snapshots.get(name)
+                orig = state.snapshots.get(name)
                 if orig is None:
                     continue
                 if torch is not None and isinstance(param, torch.Tensor):
@@ -115,27 +162,30 @@ class NormWssController:
                     param[:] = orig
                 else:
                     param[...] = orig
-        self._perturbed = False
-        self._last_scale = 0.0
-        self._last_seed = -1
-        return self.num_tensors
+        state.perturbed = False
+        state.last_scale = 0.0
+        state.last_seed = -1
+        self._last_num_tensors = count
+        return count
 
     def apply(self, model: Any, scale: float, seed: int = 0) -> int:
         """Apply Norm-Layer WSS perturbation, or restore if `scale <= 0`."""
-        self._ensure_snapshots(model)
+        state = self._ensure_snapshots(model)
         if scale <= 0.0:
             return self.restore(model)
 
         if seed <= 0:
             seed = random.SystemRandom().randint(1, 2**31 - 1)
 
-        if self._perturbed and self._last_scale == scale and self._last_seed == seed:
-            return self.num_tensors
+        count = len(state.snapshots)
+        if state.perturbed and state.last_scale == scale and state.last_seed == seed:
+            self._last_num_tensors = count
+            return count
 
         no_grad = torch.no_grad() if torch is not None else _nullcontext()
         with no_grad:
             for idx, (name, param) in enumerate(self._iter_norm_params(model)):
-                orig = self._snapshots[name]
+                orig = state.snapshots[name]
                 tensor_seed = (int(seed) + idx * 1000003) & 0x7FFFFFFF
 
                 if torch is not None and isinstance(param, torch.Tensor):
@@ -164,10 +214,11 @@ class NormWssController:
                     rng = random.Random(tensor_seed)
                     param[:] = [float(x) + float(scale) * rms * rng.gauss(0.0, 1.0) for x in orig]
 
-        self._perturbed = True
-        self._last_scale = float(scale)
-        self._last_seed = int(seed)
-        return self.num_tensors
+        state.perturbed = True
+        state.last_scale = float(scale)
+        state.last_seed = int(seed)
+        self._last_num_tensors = count
+        return count
 
 
 class _nullcontext:
@@ -237,6 +288,16 @@ def _argmax_1d(logits: Any) -> int:
     return best_i
 
 
+def _worker_apply_wss(
+    model: Any,
+    scale: float,
+    seed: int,
+    name_filter: Callable[[str], bool] = _is_norm_weight_name,
+) -> int:
+    """Top-level picklable entry point for vLLM `llm.apply_model(...)`."""
+    return NormWssController(name_filter=name_filter).apply(model, scale, seed)
+
+
 class VllmFlexWssEngine:
     """Version-agnostic wrapper for Norm-Layer WSS + 2-sequence FLEx on vLLM.
 
@@ -266,7 +327,14 @@ class VllmFlexWssEngine:
         if self.llm is None:
             return 0
         if hasattr(self.llm, "apply_model"):
-            counts = self.llm.apply_model(lambda model: self.wss.apply(model, wss_scale, wss_seed))
+            counts = self.llm.apply_model(
+                functools.partial(
+                    _worker_apply_wss,
+                    scale=wss_scale,
+                    seed=wss_seed,
+                    name_filter=self.wss.name_filter,
+                )
+            )
             return int(counts[0]) if isinstance(counts, (list, tuple)) else int(counts)
         return self.wss.apply(self.llm, wss_scale, wss_seed)
 
@@ -351,15 +419,43 @@ def serve_openai_adapter(engine: VllmFlexWssEngine, host: str = "127.0.0.1", por
             if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": "Not found"})
                 return
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return
+            if length < 0 or length > 32 * 1024 * 1024:
+                self._send_json(413 if length > 0 else 400, {"error": "Invalid request size"})
+                return
+            try:
+                raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                body = json.loads(raw_body)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "JSON object expected"})
+                return
 
-            wss_scale = float(body.get("wss_scale", 0.0) or 0.0)
-            wss_seed = int(body.get("wss_seed", 0) or 0)
-            flex_lambda = float(body.get("flex_lambda", 0.0) or 0.0)
-            flex_alpha = float(body.get("flex_alpha", 0.01) or 0.01)
-            flex_max_tokens = int(body.get("flex_max_tokens", 0) or 0)
-            max_tokens = int(body.get("max_tokens", 256) or 256)
+            try:
+                raw_wss_scale = body.get("wss_scale")
+                raw_wss_seed = body.get("wss_seed")
+                raw_flex_lambda = body.get("flex_lambda")
+                raw_flex_alpha = body.get("flex_alpha")
+                raw_flex_max = body.get("flex_max_tokens")
+                raw_max_tokens = body.get("max_tokens")
+                raw_temp = body.get("temperature")
+
+                wss_scale = float(raw_wss_scale) if raw_wss_scale is not None else 0.0
+                wss_seed = int(raw_wss_seed) if raw_wss_seed is not None else 0
+                flex_lambda = float(raw_flex_lambda) if raw_flex_lambda is not None else 0.0
+                flex_alpha = float(raw_flex_alpha) if raw_flex_alpha is not None else 0.01
+                flex_max_tokens = int(raw_flex_max) if raw_flex_max is not None else 0
+                max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else 256
+                temperature = float(raw_temp) if raw_temp is not None else 0.0
+            except (TypeError, ValueError) as exc:
+                self._send_json(400, {"error": f"Invalid numeric parameter: {exc}"})
+                return
 
             if engine.llm is None:
                 self._send_json(503, {"error": "No vLLM LLM instance attached."})
@@ -372,17 +468,22 @@ def serve_openai_adapter(engine: VllmFlexWssEngine, host: str = "127.0.0.1", por
                 with engine._lock:
                     engine.apply_wss(wss_scale, wss_seed)
                     sp = SamplingParams(
-                        temperature=float(body.get("temperature", 0.0)),
+                        temperature=temperature,
                         max_tokens=max_tokens,
                     )
                     outputs = engine.llm.chat(body.get("messages", []), sampling_params=sp)
-                    text = outputs[0].outputs[0].text
+                    if not outputs or not outputs[0].outputs:
+                        self._send_json(502, {"error": "Empty completion from vLLM"})
+                        return
+                    first_out = outputs[0].outputs[0]
+                    text = first_out.text
+                    finish_reason = getattr(first_out, "finish_reason", None) or "stop"
                 self._send_json(
                     200,
                     {
                         "id": f"chatcmpl-{int(time.time())}",
                         "object": "chat.completion",
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish_reason}],
                     },
                 )
                 return
@@ -501,6 +602,51 @@ def run_self_test() -> int:
     assert toks == [1, 1, 0, 2], f"Unexpected prefix-FLEx sequence: {toks}"
     assert meta["flex_steps"] == 2, f"Expected 2 FLEx steps, got {meta['flex_steps']}"
     assert meta["norm_tensors"] == 2
+
+    # 4. Verify norm weight name filtering (ln_1 / ln_f accepted, prenorm_proj / normalizer / bias rejected)
+    assert _is_norm_weight_name("transformer.h.0.ln_1.weight")
+    assert _is_norm_weight_name("transformer.ln_f.weight")
+    assert _is_norm_weight_name("model.layers.0.ln1.weight")
+    assert _is_norm_weight_name("model.layers.0.self_attn.q_norm.weight")
+    assert _is_norm_weight_name("model.norm_f.weight")
+    assert not _is_norm_weight_name("model.layers.0.prenorm_proj.weight")
+    assert not _is_norm_weight_name("model.layers.0.normalizer.weight")
+    assert not _is_norm_weight_name("model.layers.0.input_layernorm.bias")
+    assert not _is_norm_weight_name("weight")
+
+    # 5. Verify worker-side RPC serialization (apply_model) and multi-shard TP state isolation
+    import pickle
+
+    class FakeMultiprocLLM:
+        def __init__(self, worker_model: Any) -> None:
+            self.worker_model = worker_model
+
+        def apply_model(self, fn: Callable[[Any], int]) -> list[int]:
+            payload = pickle.dumps(fn)
+            remote_fn = pickle.loads(payload)
+            return [remote_fn(self.worker_model)]
+
+    rpc_model = MockModel()
+    rpc_engine = VllmFlexWssEngine(llm=FakeMultiprocLLM(rpc_model))
+    rpc_engine.apply_wss(0.08, 1234)
+    rpc_first = to_list(rpc_model.params["model.layers.0.input_layernorm.weight"])
+    assert rpc_first != [1.0] * 16
+    rpc_engine.apply_wss(0.08, 1234)
+    assert to_list(rpc_model.params["model.layers.0.input_layernorm.weight"]) == rpc_first
+    rpc_engine.apply_wss(0.0, 0)
+    assert to_list(rpc_model.params["model.layers.0.input_layernorm.weight"]) == [1.0] * 16
+
+    shard_0 = MockModel()
+    shard_1 = MockModel()
+    tp_ctrl = NormWssController()
+    tp_ctrl.apply(shard_0, scale=0.08, seed=777)
+    tp_ctrl.apply(shard_1, scale=0.08, seed=777)
+    assert to_list(shard_0.params["model.layers.0.input_layernorm.weight"]) != [1.0] * 16
+    assert to_list(shard_1.params["model.layers.0.input_layernorm.weight"]) != [1.0] * 16
+    tp_ctrl.restore(shard_0)
+    tp_ctrl.restore(shard_1)
+    assert to_list(shard_0.params["model.layers.0.input_layernorm.weight"]) == [1.0] * 16
+    assert to_list(shard_1.params["model.layers.0.input_layernorm.weight"]) == [1.0] * 16
 
     backend = "PyTorch" if torch is not None else ("NumPy" if np is not None else "pure-Python")
     print(f"vllm_flex_wss.py --self-test ({backend}): PASS")

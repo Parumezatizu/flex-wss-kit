@@ -207,7 +207,7 @@ index 8d4682a..cd67bf2 100644
 +                    else if (key == "wss_scale") req_wss_scale = std::max(0.0f, fv);
 +                    else if (key == "wss_seed") req_wss_seed = std::strtoll(tok.c_str() + eq + 1, nullptr, 10);
 +                    else if (key == "flex_lambda") req_flex_lambda = std::max(0.0f, fv);
-+                    else if (key == "flex_alpha") req_flex_alpha = std::max(0.0f, fv);
++                    else if (key == "flex_alpha") req_flex_alpha = std::clamp(fv, 0.0f, 1.0f);
 +                    else if (key == "flex_max_tokens") req_flex_max_tokens = std::max<int64_t>(0, std::strtoll(tok.c_str() + eq + 1, nullptr, 10));
 +                    else if (key == "flex_neg_ids") {
 +                        req_flex_neg_ids.clear();
@@ -477,10 +477,10 @@ index 8d4682a..cd67bf2 100644
 +                        continue;
 +                    }
 +                    const int T_w = flex_mtp_on ? flex_T : 1;
-+                    int flex_rows[strata::kernels::kVerifyMaxT];
-+                    int32_t flex_toks[strata::kernels::kVerifyMaxT];
-+                    int64_t flex_pos[strata::kernels::kVerifyMaxT];
-+                    int32_t flex_out[strata::kernels::kVerifyMaxT];
++                    int flex_rows[2 * strata::kernels::kVerifyMaxT];
++                    int32_t flex_toks[2 * strata::kernels::kVerifyMaxT];
++                    int64_t flex_pos[2 * strata::kernels::kVerifyMaxT];
++                    int32_t flex_out[2 * strata::kernels::kVerifyMaxT];
 +                    for (int j = 0; j < T_w; ++j) {
 +                        const int32_t tj = (j == 0) ? x : drafts[(size_t) j - 1];
 +                        flex_rows[j] = 0;
