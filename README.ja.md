@@ -95,9 +95,11 @@ flex-wss-kit/
 ├── proxy/
 │   ├── flex_wss_proxy.py                 # 依存ゼロ OpenAI 互換 HTTP/SSE プロキシ + /_control
 │   └── README.md                         # DSH / OpenCode / Codex 等への接続ガイド
+├── benchmarks/
+│   └── colab/                            # Colab 大規模検証ランナー＆ノートブック
 └── docs/
     ├── BENCHMARK_REPORT.ja.md            # 詳細ベンチマークレポート（日本語）
-    └── charts/                           # 300 DPI PNG グラフ
+    └── charts/                           # 軽量化済み PNG グラフ
 ```
 
 ---
@@ -122,7 +124,12 @@ flex-wss-kit/
 ```bash
 python3 vllm/vllm_flex_wss.py --self-test
 python3 proxy/flex_wss_proxy.py --self-test
+python3 benchmarks/colab/flex_wss_colab_runner.py --self-test
 ```
+
+### Google Colab 大規模検証の再現
+
+再現用の Colab 実行資産（`flex_wss_colab_runner.py` と `flex_wss_large_scale_eval.ipynb`、旧 `flex-wss-colab` から統合）は [`benchmarks/colab/`](benchmarks/colab/) にあります。`flex_wss_large_scale_eval.ipynb` を Google Colab（L4 / A100 GPU）で開き、セル 1〜6 を実行すると Google Drive へチェックポイント保存しながら大規模検証を再現できます。
 
 ---
 

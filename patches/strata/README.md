@@ -3,9 +3,10 @@
 This patch (`norm-wss-prefix-flex-mtp.patch`, 3 files, `+557 / -6` lines) brings **Norm-Layer WSS**, **GPU-resident 2-slot Batched FLEx**, and **Prefix FLEx with automatic mid-generation MTP resume (`flex_max_tokens`)** to the Strata inference engine.
 
 - **Modified files**:
-  - `engine/src/program/generate.cpp` (`+522` lines)
-  - `terminal/serve/server.py` (`+38 / -6` lines)
-  - `terminal/serve/server_parts/http_api.py` (`+3` lines)
+  - `engine/src/program/generate.cpp` (`+522` lines, pre-patch blob `8d4682a`)
+  - `terminal/serve/server.py` (`+38 / -6` lines, pre-patch blob `88fc5ef`)
+  - `terminal/serve/server_parts/http_api.py` (`+3` lines, pre-patch blob `ca6ceaf`)
+- **Target / Base Commit Note**: This patch targets the Strata inference engine source tree containing `engine/src/program/generate.cpp`, `terminal/serve/server.py`, and `terminal/serve/server_parts/http_api.py` at the pre-patch Git blob revisions listed above. Because Strata does not pin a single public release tag here, verify applicability with `git apply --check` before applying; if your checkout has drifted, use `git apply --3way` or port the `NormWssManager` and 2-slot Prefix FLEx hunks manually.
 
 ---
 

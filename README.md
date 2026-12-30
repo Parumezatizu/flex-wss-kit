@@ -95,9 +95,11 @@ flex-wss-kit/
 ├── proxy/
 │   ├── flex_wss_proxy.py                 # Zero-dependency OpenAI HTTP/SSE proxy + /_control
 │   └── README.md                         # Attach DSH, OpenCode, Codex, etc.
+├── benchmarks/
+│   └── colab/                            # Standalone Colab runner & notebook (no repo push required)
 └── docs/
     ├── BENCHMARK_REPORT.ja.md            # Full experimental report (Japanese)
-    └── charts/                           # 300-DPI PNG charts
+    └── charts/                           # Optimized PNG charts
 ```
 
 ---
@@ -122,7 +124,12 @@ All three engines (and `proxy/flex_wss_proxy.py`) share the same per-request JSO
 ```bash
 python3 vllm/vllm_flex_wss.py --self-test
 python3 proxy/flex_wss_proxy.py --self-test
+python3 benchmarks/colab/flex_wss_colab_runner.py --self-test
 ```
+
+### Large-Scale Google Colab Reproduction
+
+Reproducible Colab benchmark assets (`flex_wss_colab_runner.py` and `flex_wss_large_scale_eval.ipynb`, integrated from `flex-wss-colab`) live in [`benchmarks/colab/`](benchmarks/colab/). Upload `flex_wss_large_scale_eval.ipynb` to Google Colab (L4 or A100 GPU) and run cells 1–6 to reproduce the large-scale WSS + FLEx evaluations with checkpointing to Google Drive.
 
 ---
 

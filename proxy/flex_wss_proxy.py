@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""DSH + Strata WSS/FLEx transparent OpenAI-compatible proxy.
+"""Universal Norm-Layer WSS + FLEx transparent OpenAI-compatible proxy.
 
-Listens on 127.0.0.1:<port> (default 18197) and proxies /v1/* and /health to
-an upstream OpenAI-compatible server (default http://127.0.0.1:18196).
+Listens on <host>:<port> (default 127.0.0.1:18197) and proxies /v1/* and
+/health to an upstream OpenAI-compatible server (default http://127.0.0.1:18196).
 Supports both streaming SSE and non-streaming /v1/chat/completions.
 """
 
@@ -12,6 +12,7 @@ import argparse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import sys
 import threading
 import time
@@ -22,6 +23,7 @@ import urllib.request
 
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 MAX_LATENCY_SAMPLES = 1000
+DEFAULT_MAX_LATENCY_SAMPLES = MAX_LATENCY_SAMPLES
 
 DEFAULT_CONTROL = {
     "temperature": None,
@@ -35,36 +37,79 @@ DEFAULT_CONTROL = {
 }
 
 
-def _validate_control_patch(payload: object) -> dict:
-    """Validate `/_control` updates so invalid input cannot poison subsequent requests."""
+def _is_finite_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def validate_control_update(payload: object) -> dict:
+    """Validate and normalize a /_control payload before applying it."""
     if not isinstance(payload, dict):
         raise ValueError("Control payload must be a JSON object")
-    cleaned: dict = {}
-    for key, val in payload.items():
-        if key not in DEFAULT_CONTROL:
-            continue
-        if key in ("temperature", "wss_scale", "flex_lambda", "flex_alpha"):
-            if val is not None:
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
-                    raise ValueError(f"{key} must be a number or null")
-                val = float(val)
-            cleaned[key] = val
-        elif key in ("wss_seed", "flex_max_tokens"):
-            if val is not None:
-                if isinstance(val, bool) or not isinstance(val, int):
-                    raise ValueError(f"{key} must be an integer or null")
-            cleaned[key] = val
-        elif key == "flex_only_first_turn":
-            if not isinstance(val, bool):
-                raise ValueError("flex_only_first_turn must be a boolean")
-            cleaned[key] = val
-        elif key == "flex_neg_prefix_messages":
-            if val is None:
-                val = []
-            if not isinstance(val, list) or not all(isinstance(m, dict) for m in val):
-                raise ValueError("flex_neg_prefix_messages must be a list of message objects")
-            cleaned[key] = list(val)
-    return cleaned
+
+    validated: dict = {}
+
+    if "temperature" in payload:
+        val = payload["temperature"]
+        if val is not None:
+            if not _is_finite_number(val) or not (0.0 <= float(val) <= 2.0):
+                raise ValueError("temperature must be null or a finite number in [0.0, 2.0]")
+            val = float(val)
+        validated["temperature"] = val
+
+    if "wss_scale" in payload:
+        val = payload["wss_scale"]
+        if val is not None:
+            if not _is_finite_number(val) or not (0.0 <= float(val) <= 2.0):
+                raise ValueError("wss_scale must be null or a finite number in [0.0, 2.0]")
+            val = float(val)
+        validated["wss_scale"] = val
+
+    if "wss_seed" in payload:
+        val = payload["wss_seed"]
+        if val is not None and (not isinstance(val, int) or isinstance(val, bool) or val < 0):
+            raise ValueError("wss_seed must be null or a non-negative integer")
+        validated["wss_seed"] = val
+
+    if "flex_lambda" in payload:
+        val = payload["flex_lambda"]
+        if val is not None:
+            if not _is_finite_number(val) or not (0.0 <= float(val) <= 10.0):
+                raise ValueError("flex_lambda must be null or a finite number in [0.0, 10.0]")
+            val = float(val)
+        validated["flex_lambda"] = val
+
+    if "flex_alpha" in payload:
+        val = payload["flex_alpha"]
+        if val is not None:
+            if not _is_finite_number(val) or not (0.0 < float(val) <= 1.0):
+                raise ValueError("flex_alpha must be null or a finite number in (0.0, 1.0]")
+            val = float(val)
+        validated["flex_alpha"] = val
+
+    if "flex_neg_prefix_messages" in payload:
+        val = payload["flex_neg_prefix_messages"]
+        if not isinstance(val, list) or not all(
+            isinstance(m, dict) and isinstance(m.get("role"), str) and "content" in m
+            for m in val
+        ):
+            raise ValueError(
+                "flex_neg_prefix_messages must be a list of message objects with string 'role' and 'content'"
+            )
+        validated["flex_neg_prefix_messages"] = list(val)
+
+    if "flex_only_first_turn" in payload:
+        val = payload["flex_only_first_turn"]
+        if not isinstance(val, bool):
+            raise ValueError("flex_only_first_turn must be a boolean")
+        validated["flex_only_first_turn"] = val
+
+    if "flex_max_tokens" in payload:
+        val = payload["flex_max_tokens"]
+        if val is not None and (not isinstance(val, int) or isinstance(val, bool) or val < 0):
+            raise ValueError("flex_max_tokens must be null or a non-negative integer")
+        validated["flex_max_tokens"] = val
+
+    return validated
 
 
 def _validate_upstream_url(url: str) -> str:
@@ -75,8 +120,11 @@ def _validate_upstream_url(url: str) -> str:
 
 
 class ProxyState:
-    def __init__(self, upstream: str) -> None:
+    def __init__(self, upstream: str, max_latency_samples: int = DEFAULT_MAX_LATENCY_SAMPLES) -> None:
+        if max_latency_samples <= 0:
+            raise ValueError("max_latency_samples must be positive")
         self.upstream = _validate_upstream_url(upstream)
+        self.max_latency_samples = max_latency_samples
         self.lock = threading.Lock()
         self.control = dict(DEFAULT_CONTROL)
         self.stats = {
@@ -88,14 +136,14 @@ class ProxyState:
             "flex_skipped_turns": 0,
             "errors": 0,
             "last_injected_params": {},
-            "streaming_latencies_ms": deque(maxlen=MAX_LATENCY_SAMPLES),
-            "non_streaming_latencies_ms": deque(maxlen=MAX_LATENCY_SAMPLES),
+            "streaming_latencies_ms": deque(maxlen=max_latency_samples),
+            "non_streaming_latencies_ms": deque(maxlen=max_latency_samples),
         }
 
     def update_control(self, payload: object) -> dict:
-        cleaned = _validate_control_patch(payload)
+        validated = validate_control_update(payload)
         with self.lock:
-            self.control.update(cleaned)
+            self.control.update(validated)
             return dict(self.control)
 
     def get_control(self) -> dict:
@@ -331,11 +379,13 @@ def make_handler(state: ProxyState):
                         self.end_headers()
                         headers_sent = True
                         self.close_connection = True
+                        # Read and flush line-by-line so SSE token events are forwarded immediately
+                        # without waiting to fill a fixed-size read buffer.
                         while True:
-                            chunk = resp.read(4096)
-                            if not chunk:
+                            line = resp.readline()
+                            if not line:
                                 break
-                            self.wfile.write(chunk)
+                            self.wfile.write(line)
                             self.wfile.flush()
                     else:
                         data = resp.read()
@@ -573,6 +623,49 @@ def run_self_test() -> int:
         assert stats["flex_injected_turns"] == 1
         assert stats["flex_skipped_turns"] == 1
 
+        # 6. Verify /_control validation rejects bad types and out-of-range values
+        invalid_payloads = [
+            {"wss_scale": -0.1},
+            {"wss_scale": "high"},
+            {"wss_seed": -1},
+            {"wss_seed": True},
+            {"flex_lambda": -0.5},
+            {"flex_alpha": 0.0},
+            {"flex_alpha": 1.5},
+            {"temperature": 3.0},
+            {"flex_only_first_turn": "yes"},
+            {"flex_max_tokens": -10},
+            {"flex_neg_prefix_messages": ["not-a-dict"]},
+            ["not-a-dict"],
+        ]
+        for bad in invalid_payloads:
+            bad_req = urllib.request.Request(f"{base}/_control", data=json.dumps(bad).encode("utf-8"),
+                                             headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                urllib.request.urlopen(bad_req, timeout=5)
+                raise AssertionError(f"Expected HTTP 400 for invalid payload: {bad}")
+            except urllib.error.HTTPError as err:
+                assert err.code == 400, f"Expected 400 for {bad}, got {err.code}"
+
+        # 7. Verify bounded deque prevents unbounded latency list growth
+        bounded_state = ProxyState("http://127.0.0.1:1", max_latency_samples=3)
+        for i in range(5):
+            bounded_state.record_request(is_chat=True, is_stream=True, latency_ms=float(i))
+            bounded_state.record_request(is_chat=True, is_stream=False, latency_ms=float(i * 10))
+        b_stats = bounded_state.get_stats()
+        assert b_stats["streaming_latencies_ms"] == [2.0, 3.0, 4.0]
+        assert b_stats["non_streaming_latencies_ms"] == [20.0, 30.0, 40.0]
+
+        # 8. Verify null reset and upstream URL scheme validation (PR #1 semantics)
+        state.update_control({"wss_scale": 0.1})
+        reset_ctrl = state.update_control({"wss_scale": None})
+        assert reset_ctrl["wss_scale"] is None
+        try:
+            ProxyState("ftp://127.0.0.1:21")
+            raise AssertionError("Expected ValueError for non-http upstream scheme")
+        except ValueError:
+            pass
+
         print("flex_wss_proxy.py --self-test: PASS")
         return 0
     finally:
@@ -581,7 +674,8 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="DSH + Strata WSS/FLEx Proxy")
+    parser = argparse.ArgumentParser(description="Universal Norm-Layer WSS + FLEx OpenAI-compatible Proxy")
+    parser.add_argument("--host", default="127.0.0.1", help="Host interface to bind (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=18197, help="Port to listen on (default: 18197)")
     parser.add_argument("--upstream", default="http://127.0.0.1:18196", help="Upstream base URL")
     parser.add_argument("--self-test", action="store_true", help="Run built-in mock self-test")
@@ -591,8 +685,8 @@ def main() -> int:
         return run_self_test()
 
     state = ProxyState(args.upstream)
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state))
-    print(f"flex_wss_proxy listening on http://127.0.0.1:{args.port} -> {state.upstream}", flush=True)
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    print(f"flex_wss_proxy listening on http://{args.host}:{args.port} -> {state.upstream}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
